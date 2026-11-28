@@ -60,7 +60,7 @@ cdpUrl='http://127.0.0.1:9222'
 .venv/bin/python scripts/sword_session.py --cdp-url "$cdpUrl" --store "$sessionFile" capture vip --wait 300
 ```
 
-在開啟的活動頁以自己的帳號登入、完成驗證及角色綁定；完成後核對輸出的身份。接著簽發 official session，先查詢兩站福利，再由玩家明確決定是否執行領取：
+在開啟的活動頁以自己的帳號登入、完成驗證及角色綁定，完成後核對輸出的身份。接著簽發 official session，先用 `benefits all` 唯讀查詢，再決定是否執行 `--claim`。若 store 已設定二週年活動，`--claim` 也會在符合條件時消耗 5 張已有抽獎券。詳見 [二週年活動](#臨時活動二週年預約與任務)。
 
 ```bash
 .venv/bin/python scripts/sword_session.py --store "$sessionFile" mint official --source vip
@@ -68,7 +68,7 @@ cdpUrl='http://127.0.0.1:9222'
 .venv/bin/python scripts/sword_session.py --store "$sessionFile" benefits all --claim
 ```
 
-`benefits all` 預設唯讀；`--claim` 才會送出簽到或已符合條件的免費獎勵請求。這些命令是單次執行，不會建立 cron 工作。首次 `capture` 需要 GUI，session 有效後，Linux headless 環境可透過 HTTP 執行 `restore`（不帶 `--browser`）、`status`、`mint` 與 `benefits`，不需 CDP。請先閱讀上方的 [目前狀態與限制](#目前狀態與限制)；成功分支尚未在真實可領獎帳號上驗證，不保證可領資格或遊戲內入帳。
+首次 `capture` 需要 GUI。session 有效後，Linux headless 環境可透過 HTTP 執行 `restore`（不帶 `--browser`）、`status`、`mint` 與 `benefits`。操作前請查閱 [目前狀態與限制](#目前狀態與限制)。
 
 沒有桌面的 Linux 主機可先在自己的桌面電腦完成綁定，再將自己的 session 檔安全移至主機，設為 `0600` 權限，並用 `--store` 指向該檔案。憑證失效後仍需回到可操作瀏覽器的環境重新綁定。
 
@@ -196,7 +196,7 @@ python scripts/sword_session.py --cdp-url $cdpUrl --store $sessionFile restore o
 python scripts/sword_session.py --store $sessionFile benefits all
 ```
 
-加上 `--claim` 才會執行簽到與領獎，也可將 all 換成 vip 或 official：
+加上 `--claim` 才會執行簽到與領獎。若 `all` 納入二週年活動，也會在符合條件時投入 5 張已有抽獎券。只處理單一常設站時，可將 `all` 換成 `vip` 或 `official`。
 
 ```powershell
 python scripts/sword_session.py --store $sessionFile benefits all --claim
@@ -207,7 +207,7 @@ python scripts/sword_session.py --store $sessionFile benefits all --claim
 - 週三小確幸：今日簽到；網站回傳 `signed_today=true` 時跳過。
 - VIP 會員中心：已解鎖的日、週、月、賽季禮包、可補領差額，以及可領取的累計登入天數獎勵。
 
-已領取與未達條件的項目會顯示狀態並跳過。此指令只處理上述免費項目，且是單次執行，不會自動設定排程。
+已領取與未達條件的項目會顯示狀態並跳過。每次呼叫只執行一次。二週年的領獎、扣券條件及排程用法見 [二週年活動](#臨時活動二週年預約與任務)。
 
 每次執行先向網站核對 aid、角色、伺服器與活動。選擇 all 時，納入的活動必須是相同帳號與角色，且身份及狀態格式都確認通過後才開始領取；這項檢查不代表 capture 已具有保存前身份確認功能。
 
@@ -224,6 +224,7 @@ python scripts/sword_session.py --store $sessionFile benefits all --claim
 | 預熱任務 | 2026-11-27 09:59 截止 |
 | 週年任務 | 2026-11-27 10:00 開始 |
 | 任務完成、組隊期間 | 2027-01-01 23:59 截止 |
+| 每日抽獎活動 | 2026-11-11 08:00 至 2027-01-01 23:59 |
 | 已達成獎勵領取 | 2027-01-15 23:59 截止 |
 
 工具按台北時間（UTC+8）設定本地日期上限，並另外尊重伺服器的活動階段、鎖定與到期狀態。規則本身未明示時區；若官方變更日期或介面，需重新核對設定。`2027-01-16 00:00:00+08:00` 起，工具會跳過這個活動，不再對它登入、查詢或領取；原本兩個常設活動繼續處理。
@@ -239,17 +240,23 @@ Linux 使用 `.venv/bin/python` 取代 `python`。如果網站仍要求活動角
 
 支援領取伺服器已標記完成的預熱／週年個人／週年組隊任務獎勵，以及已解鎖的週年個人里程碑。加上 `--claim` 時，每日「查看今日爆料」會先讀取官方當日內容、輸出標題與內文及圖片／詳情連結，再回報任務完成，確認可領後領取獎勵並重新查詢驗證。這段流程使用 API，不需要瀏覽器或 Agent。
 
-每日爆料只在預熱／預約階段、任務未鎖定時自動完成，本地完成上限為 **2026-11-27 10:00+08:00**。尚未公布內容、已領取或已截止時會跳過；已完成但未領取則直接領獎。執行中跨台北午夜會停止，請重新執行以處理新的一天；未領的每日獎勵不跨日保留。不帶 `--claim` 只查詢，不回報完成或領獎。
+每日爆料只在預熱／預約階段、任務未鎖定時自動完成，本地完成上限為 **2026-11-27 10:00+08:00**。尚未公布內容、已領取或已截止時會跳過，已完成但未領取則直接領獎。執行中跨台北午夜會停止，未領的每日獎勵不跨日保留。
 
-遊戲內條件與其他社群任務仍需先由玩家完成。預約、加入／退出隊伍、手機綁定與抽獎投入都需在頁面手動操作；組隊預約獎勵領取會鎖定隊伍，也保留由玩家手動確認。
+預約、隊伍異動、手機驗證、遊戲內條件與其他社群任務維持手動。領取組隊預約獎勵會鎖定隊伍，須由玩家確認。
+
+**這版的 `--claim` 納入二週年時，也會每日消耗 5 張已有抽獎券。** 工具先處理可領的活動獎勵，再重查最新狀態，符合條件才投入。抽獎每日台北時間 16:00 截止、17:00 開獎。每日只能提交一次，送出後張數即鎖定。當日已投（含 1～4 張）或餘額少於 5 張時跳過，工具不買券或充值。不帶 `--claim` 只查詢。
 
 ```powershell
 python scripts/sword_session.py --store $sessionFile benefits anniversary2026 --claim
 ```
 
-已設定且尚未到期時，`benefits all --claim` 會一併處理此活動。尚未設定或已到期則顯示跳過，不會要求既有使用者一定要綁定新活動。活動結束後的領獎期僅處理伺服器仍允許領取的獎勵，不補做或補領已過每日期限的任務。
+`benefits all --claim` 也會處理已設定且尚未到期的二週年活動。store 裡沒有 `anniversary2026` session 或活動已到期時，`all` 照常只處理 `vip` 和 `official`。活動結束後至 2027-01-15 23:59，只處理伺服器仍允許領取的既有獎勵。
+
+Hermes 排程可沿用 `benefits all --claim`，前提是指向新版腳本、使用含有效 `anniversary2026` session 的 store，並在台北時間每日 16:00 前執行。這次更新未改動排程設定，Hermes 若使用另一份腳本，須另外更新該副本。
 
 2026-11-07 已實測簽發相同角色的活動 session，唯讀核對任務 API 及當日爆料內容，並驗證已領取時跳過寫入。當時預熱任務均已領取，週年任務與里程碑尚未解鎖；沒有執行新的獎勵領取。每日完成、領獎、跨日與到期分支以離線測試覆蓋。
+
+2026-11-28 新增 18 項抽獎離線測試，完整套件在 Linux 通過 95 項、Windows 通過 94 項並略過 1 項 POSIX 檢查。已核對公開 GET 回應及今日截止後不投入；當前環境沒有活動 session，登入後可投入的回應與實際扣券仍待實機驗證。詳見 [API 記錄](references/protocol.md#二週年臨時活動)。
 
 ## 指令參考
 
@@ -264,8 +271,8 @@ python scripts/sword_session.py --store $sessionFile benefits anniversary2026 --
 | `refresh vip` | 嘗試重簽，失敗或過期時退回 capture | 退回 capture 時需要 |
 | `status` | 檢查已保存活動的 session，跳過到期活動 | 否 |
 | `list` | 顯示保存的身份、時間與憑證到期資訊 | 否 |
-| `benefits all` | 只查簽到與免費會員獎勵狀態 | 否 |
-| `benefits all --claim` | 執行符合條件的免費簽到／領獎 | 否 |
+| `benefits all` | 唯讀查詢已選活動的簽到、獎勵及抽獎狀態 | 否 |
+| `benefits all --claim` | 簽到與領獎，納入二週年且符合條件時投入 5 張已有券 | 否 |
 | `logout vip --browser` | 呼叫登出 API 並清除部分頁面登入資料 | 是 |
 
 `logout --browser` 會影響 `.swordofjustice.com` 共用的活動 cookie，並移除該網頁 origin 下符合 `roleToken` / `loginAid` 的 localStorage key，可能影響同源的其他活動。它不會完整清除 UniSDK 登入，不能當成完整的帳號切換工具。

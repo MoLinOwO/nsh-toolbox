@@ -1,6 +1,6 @@
 ---
 name: swordofjustice-session
-description: 管理逆水寒台服官網會員中心、簽到與臨時活動福利，包括登入 session 擷取與恢復、免費獎勵領取及活動到期停用。當使用者要求查詢或領取自己帳號的官網福利、恢復登入或重新綁定時使用。
+description: 管理逆水寒台服官網會員中心、簽到與臨時活動福利，包括登入 session 擷取與恢復、免費領獎及使用已有券參與抽獎。當使用者要求查詢或領取自己帳號的官網福利、參加活動抽獎、恢復登入或重新綁定時使用。
 ---
 
 # 逆水寒台服官網福利
@@ -37,8 +37,8 @@ python scripts/sword_session.py status                  # 用已保存 session �
 python scripts/sword_session.py list                    # 列出各站 session 與 roleInfoToken 有效期
 python scripts/sword_session.py mint official            # 用已擷取的 roleInfoToken 為另一站簽發
 python scripts/sword_session.py refresh vip              # 失效時重簽，失敗則退回要求手動綁定
-python scripts/sword_session.py benefits all             # 只查簽到與免費獎勵狀態
-python scripts/sword_session.py benefits all --claim     # 有使用者領取授權時執行
+python scripts/sword_session.py benefits all             # 唯讀查詢已選活動狀態
+python scripts/sword_session.py benefits all --claim     # 依下方規則核對領取與扣券授權
 ```
 
 常設站點為 vip（會員中心）與 official（週三小確幸）；臨時活動 anniversary2026 的使用方式與截止日期見下節。以上指令從 skill 根目錄執行，或把腳本路徑換成安裝位置的絕對路徑。
@@ -47,11 +47,13 @@ python scripts/sword_session.py benefits all --claim     # 有使用者領取授
 
 anniversary2026 對應 [二週年活動](https://www.swordofjustice.com/h5/20261030/yyhdzh-cht/#/)。任務與組隊到 2027-01-01 23:59，已達成獎勵領取到 2027-01-15 23:59。規則未明示時區，工具採台北時間 UTC+8 作本地上限並尊重伺服器 phase。2027-01-16 00:00+08:00 起禁止該活動的登入、查詢與寫入，不因舊 session 仍有效而延長。
 
-同一角色可先 mint anniversary2026 --source vip，再 benefits anniversary2026 唯讀核對。需要活動角色綁定時由使用者在網頁手動完成。all 只納入已設定且未到期的臨時活動；未設定或到期時跳過，常設兩站照常處理。
+同一角色可先 `mint anniversary2026 --source vip`，再用 `benefits anniversary2026` 唯讀核對。需要活動角色綁定時由使用者在網頁手動完成。store 裡沒有 `anniversary2026` session 或活動已到期時，`all` 照常只處理 `vip` 和 `official`。
 
---claim 會自動處理每日「查看今日爆料」（task_id=1001）：讀取並輸出官方當日爆料，再回報完成，重新查詢確認可領後領獎，最後確認已領。限預熱／預約階段且未鎖定，完成上限為 2026-11-27 10:00+08:00；內容未公布、已領或已截止時跳過完成，已完成待領則直接領取。跨台北午夜停止，重新執行處理新一天；每日未領獎勵不跨日保留。不帶 --claim 不執行完成或領取。
+`--claim` 會自動處理每日「查看今日爆料」（task_id=1001）。工具讀取並輸出官方當日爆料，再回報完成，重新查詢確認可領後領獎，最後確認已領。限預熱／預約階段且未鎖定，完成上限為 2026-11-27 10:00+08:00。內容未公布、已領或已截止時跳過完成，已完成待領則直接領取。跨台北午夜停止，每日未領獎勵不跨日保留。
 
-其他任務與個人里程碑只領伺服器已完成且可領的獎勵。不自動預約、回報其他未完成任務、組隊、投入抽獎券或綁手機。組隊預約獎勵會鎖隊，保留手動確認；與遊戲內已完成的組隊任務獎勵不同。
+其他任務與個人里程碑只領伺服器已完成且可領的獎勵。預約、其他任務條件、組隊與手機驗證由使用者手動完成。組隊預約獎勵會鎖隊，須手動確認。
+
+抽獎從 2026-11-11 08:00 至 2027-01-01 23:59，每日台北時間 16:00 截止、17:00 開獎。`benefits anniversary2026 --claim` 與納入該活動的 `benefits all --claim` 會先處理可領的活動獎勵，再重查並依資格投入 5 張已有券。每日一筆，提交後張數鎖定。已有投入（含 1～4 張）或券餘額不足 5 張時跳過。
 
 預熱 tab=1 只在 server phase=2/3/6 領取；週年 tab=2/3 與個人里程碑只在 phase=3/4 領取。未知狀態、locked 或 ended 一律不寫入。每項寫入前後均重查，過期時不嘗試其他途徑或重送。參見 [臨時活動說明](README.md#臨時活動二週年預約與任務) 與 [API 記錄](references/protocol.md#二週年臨時活動)。
 
@@ -92,13 +94,15 @@ session = S.build_session("vip", store["vip"]["role_info_token"], None)
 
 ## 簽到與免費領獎
 
-先用 benefits all 查詢；使用者已要求簽到或領取時，可以接續 benefits all --claim，不必為同一批已授權的免費項目再次確認。單純問狀態或還沒授權領取時只查詢。
+先用 `benefits all` 唯讀查詢。只授權免費簽到或領獎時，可依授權對常設站執行 `benefits vip --claim` 或 `benefits official --claim`。確定 `all` 只涵蓋這兩站時，也可用 `benefits all --claim`。
+
+**任何納入二週年的 `--claim` 都須已有使用者明示的每日投入 5 張已有券授權。** 已有授權可在原範圍內沿用，無須每次確認。只要求查詢或只授權免費領獎時，對二週年維持唯讀。CLI 以同一個 `--claim` 觸發二週年領獎與抽獎投入。
 
 常設範圍為 official 今日簽到，以及 vip 日／週／月／賽季禮包、補領差額與累計登入獎勵；另可處理上述臨時活動的已完成獎勵。根據伺服器狀態選擇可領項目，已完成與未達條件的跳過，不修改資格或時間。
 
 工具會先驗證所有所選站點的帳號、角色、伺服器、活動及回應格式，再開始操作；all 模式身份混用會拒絕。每項領取前後都查狀態，POST 只送一次。逾時、格式改變、網站拒絕或結果不明時停止並報告，不能重試同一項、切換另一個帳號的 token，或改用瀏覽器再次點擊以規避結果不明。
 
-若登入失效，回到手動綁定／恢復流程。單次最多支援 32 項，沒有自動排程。成功回報需區分「本次完成」、「原本已完成」與「未達條件」；不能把 mock 測試或跳過項目說成實際領獎成功。
+若登入失效，回到手動綁定／恢復流程。單次最多支援 32 項。回報時區分本次確認、原本已完成與未達條件，實際領獎或投入以伺服器重查結果為準。Hermes 的版本、session 與執行時間條件見 [二週年活動說明](README.md#臨時活動二週年預約與任務)。
 
 2026-10-26 本機帳號的今日簽到與可解鎖會員獎勵已完成，因此當日只驗證了實機查詢及跳過分支；可領取時的寫入與驗證流程以 mock 測試覆蓋。具體 API 見 [references/protocol.md](references/protocol.md#免費福利-api)。
 

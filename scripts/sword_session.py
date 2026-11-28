@@ -31,6 +31,7 @@ import base64
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -104,6 +105,8 @@ SITES = {
         # 上限採不含該時刻，包含規則最後一分鐘的全部秒數。
         "starts_at": "2026-10-30T08:00:00+08:00",
         "daily_reveal_end_at": "2026-11-27T10:00:00+08:00",
+        "lottery_starts_at": "2026-11-11T08:00:00+08:00",
+        "lottery_end_at": "2027-01-02T00:00:00+08:00",
         "tasks_end_at": "2027-01-02T00:00:00+08:00",
         "expires_at": "2027-01-16T00:00:00+08:00",
     },
@@ -831,6 +834,107 @@ def execute_benefits(site_key: str, session: dict, items: list[dict], claim: boo
     return results
 
 
+def lottery_plan(data: dict) -> dict:
+    """Validate the official daily round; score is the available ticket balance."""
+    if not isinstance(data, dict):
+        raise RuntimeError("每日抽獎狀態格式改變")
+    for key in ("bet_id", "ticket_count", "score", "button_status", "max_tickets"):
+        if type(data.get(key)) is not int or data[key] < 0:
+            raise RuntimeError(f"每日抽獎 {key} 格式改變，停止投入")
+    if (data["button_status"] not in (1, 2, 3, 4, 5) or data["max_tickets"] != 5
+            or data["ticket_count"] > 5 or type(data.get("can_bet")) is not bool
+            or type(data.get("phone_bound")) is not bool):
+        raise RuntimeError("每日抽獎狀態未知，停止投入")
+    try:
+        day = data["display_date"]
+        if not isinstance(day, str) or datetime.fromisoformat(day).date().isoformat() != day:
+            raise ValueError("invalid day")
+        # 官方時間含奈秒；截到微秒，保持 Python 3.10 的 fromisoformat 相容性。
+        server_time = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", data["server_time"]))
+        deadline = datetime.fromisoformat(re.sub(r"(\.\d{6})\d+", r"\1", data["bet_deadline"]))
+        tz = timezone(timedelta(hours=8))
+        if (server_time.utcoffset() is None or deadline.utcoffset() is None
+                or server_time.astimezone(tz).date().isoformat() != day
+                or deadline.astimezone(tz).date().isoformat() != day):
+            raise ValueError("invalid round time")
+        cutoff = min(deadline.timestamp(), datetime.fromisoformat(day + "T16:00:00+08:00").timestamp())
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("每日抽獎日期或截止時間格式改變，停止投入") from exc
+    if daily_reveal_day() != day:
+        raise RuntimeError("每日抽獎日期與本機台北日期不同，請重新查詢")
+    plan = {"day": day, "bet_day": data.get("bet_day"), "bet_id": data["bet_id"],
+            "ticket_count": data["ticket_count"], "score": data["score"], "cutoff": cutoff,
+            "can_bet": data["can_bet"], "button_status": data["button_status"]}
+    if bool(data["bet_id"]) != bool(data["ticket_count"]) or (
+            data["button_status"] == 3 and not data["bet_id"]):
+        raise RuntimeError("每日抽獎投入紀錄不一致，停止操作")
+    if data["bet_id"]:
+        if data["can_bet"] or data["button_status"] not in (3, 4, 5):
+            raise RuntimeError("每日抽獎已投入狀態不一致，停止操作")
+        plan["state"] = "already"
+    elif max(time.time(), server_time.timestamp()) >= cutoff or data["button_status"] in (4, 5):
+        plan["state"] = "closed"
+    elif not data["phone_bound"]:
+        plan["state"] = "phone_required"
+    elif data["score"] < 5:
+        plan["state"] = "insufficient"
+    elif not data["can_bet"] or data["button_status"] != 2:
+        plan["state"] = "blocked"
+    else:
+        # ponytail: 固定每天 5 張；沿用官方回傳 bet_day，不猜缺失的輪次識別值。
+        bet_day = data.get("bet_day")
+        try:
+            fmt = "%Y%m%d" if isinstance(bet_day, str) and len(bet_day) == 8 else "%Y-%m-%d"
+            parsed = datetime.strptime(bet_day, fmt)
+            if parsed.date().isoformat() != day or parsed.strftime(fmt) != bet_day:
+                raise ValueError("wrong bet day")
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("每日抽獎缺少有效 bet_day，停止投入") from exc
+        plan["state"] = "available"
+    return plan
+
+
+def daily_lottery_status(session: dict) -> dict:
+    require_active_site("anniversary2026")
+    site = SITES["anniversary2026"]
+    now = time.time()
+    if now < datetime.fromisoformat(site["lottery_starts_at"]).timestamp():
+        return {"state": "not_started"}
+    if now >= datetime.fromisoformat(site["lottery_end_at"]).timestamp():
+        return {"state": "ended"}
+    return lottery_plan(activity_request("anniversary2026", session, "GET", "/ccc-lottery/get/status"))
+
+
+def execute_daily_lottery(session: dict, claim: bool = False, initial: dict | None = None) -> dict:
+    plan = daily_lottery_status(session) if initial is None else initial
+    if claim and plan.get("day") and daily_reveal_day() != plan["day"]:
+        raise RuntimeError("每日抽獎已跨日，請重新查詢")
+    if claim and plan["state"] in ("available", "insufficient", "phone_required", "blocked"):
+        fresh = daily_lottery_status(session)  # Rewards claimed earlier may have added tickets.
+        if fresh.get("day") != plan.get("day"):
+            raise RuntimeError("每日抽獎已跨日或截止，請重新查詢，勿直接重送")
+        plan = fresh
+        if plan["state"] == "available":
+            if daily_reveal_day() != plan["day"] or time.time() >= plan["cutoff"]:
+                raise RuntimeError("每日抽獎已跨日或超過截止時間，停止投入")
+            activity_request("anniversary2026", session, "POST", "/ccc-lottery/bet/submit",
+                             {"bet_day": plan["bet_day"], "ticket_count": 5})
+            try:
+                after = daily_lottery_status(session)
+            except RuntimeError as exc:
+                raise RuntimeError("每日抽獎已送出但結果未確認；先查狀態，勿直接重送") from exc
+            if (after.get("day") != plan["day"] or after["state"] != "already"
+                    or after.get("ticket_count") != 5):
+                raise RuntimeError("每日抽獎投入結果尚未確認；先查狀態，勿直接重送")
+            plan = {**after, "state": "submitted"}
+    labels = {"not_started": "尚未開始", "ended": "活動抽獎已結束", "closed": "今日已截止",
+              "phone_required": "需先手動完成手機綁定", "insufficient": "券數不足 5 張，跳過",
+              "blocked": "網站目前不允許投入，跳過", "available": "可投入 5 張（只查詢）",
+              "already": "今天已參加，不追加投入", "submitted": "已確認今日投入 5 張"}
+    print(f"  每日抽獎：{labels[plan['state']]}")
+    return plan
+
+
 def cmd_benefits(args) -> int:
     store = load_store(args.store)
     keys = []
@@ -854,12 +958,16 @@ def cmd_benefits(args) -> int:
             if key not in store:
                 raise RuntimeError(f"{key} 尚無 session，請先 capture 或 mint")
             verify_benefit_identity(key, store[key])
-            prepared.append((key, benefit_items(key, benefit_snapshot(key, store[key]))))
+            items = benefit_items(key, benefit_snapshot(key, store[key]))
+            lottery = daily_lottery_status(store[key]) if key == "anniversary2026" else None
+            prepared.append((key, items, lottery))
         labels = {"locked": "未達條件", "available": "可領取", "already": "已完成", "claimed": "本次完成", "ended": "已結束"}
-        for key, items in prepared:
+        for key, items, lottery in prepared:
             print(f"== {SITES[key]['label']}：{'執行' if args.claim else '只查詢'} ==")
             for item in execute_benefits(key, store[key], items, args.claim):
                 print(f"  {item['label']}：{labels[item['state']]}")
+            if key == "anniversary2026":
+                execute_daily_lottery(store[key], args.claim, lottery)
         return 0
     except RuntimeError as exc:
         print(f"停止：{exc}")
@@ -1014,9 +1122,9 @@ def main(argv=None) -> int:
                      help="同時清除瀏覽器 Cookie 與 localStorage 角色 token")
     out.set_defaults(func=cmd_logout)
 
-    benefits = sub.add_parser("benefits", help="查詢免費簽到與會員獎勵；加 --claim 才執行")
+    benefits = sub.add_parser("benefits", help="查詢簽到、獎勵與每日抽獎；加 --claim 才執行")
     benefits.add_argument("site", choices=["all", *sorted(SITES)])
-    benefits.add_argument("--claim", action="store_true", help="簽到、查看每日爆料並領免費獎勵，逐項確認、不重送")
+    benefits.add_argument("--claim", action="store_true", help="簽到、領獎並每日投入 5 張已有抽獎券，逐項確認、不重送")
     benefits.set_defaults(func=cmd_benefits)
 
     args = parser.parse_args(argv)
