@@ -1,5 +1,6 @@
 //! 主視窗：左側導覽（總覽／紀錄／設定）、可自訂主題，以及原生系統匣選單。
 use crate::{
+    codes,
     runtime::{Action, Model, Runtime, UpdateState},
     schedule::Job,
     summary::Tone,
@@ -8,9 +9,9 @@ use crate::{
 };
 use anyhow::Result;
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Div, FontWeight, IntoElement, QuitMode, Render, Rgba, Role,
-    SharedString, Stateful, Subscription, TitlebarOptions, Toggled, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, size,
+    App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, FontWeight, IntoElement,
+    QuitMode, Render, Rgba, Role, SharedString, Stateful, Subscription, TitlebarOptions, Toggled,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use nsh_benefits_core::WindowState;
 use std::{sync::Arc, time::Duration};
@@ -53,6 +54,8 @@ impl Page {
 struct Dashboard {
     runtime: Arc<Runtime>,
     page: Page,
+    /// 剛複製到剪貼簿的兌換碼，用來顯示「已複製」。
+    copied: Option<String>,
     _appearance: Subscription,
 }
 
@@ -108,6 +111,21 @@ fn button(
     primary: bool,
     enabled: bool,
 ) -> Stateful<Div> {
+    let runtime = runtime.clone();
+    pressable(p, id, label, primary, enabled, move |_, _, _| {
+        runtime.act(action);
+    })
+}
+
+/// 與 [`button`] 相同外觀，點擊時執行任意動作（複製、開網址）。
+fn pressable(
+    p: &Palette,
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    primary: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     let id = id.into();
     let label = label.into();
     let (fg, bg) = if primary {
@@ -133,14 +151,13 @@ fn button(
     if !enabled {
         return el.opacity(0.45);
     }
-    let runtime = runtime.clone();
     let focus = p.text;
     el.focusable()
         .tab_stop(true)
         .cursor_pointer()
         .hover(|s| s.opacity(0.88))
         .focus(move |s| s.border_color(focus))
-        .on_click(move |_, _, _| runtime.act(action))
+        .on_click(on_click)
 }
 
 /// 一整列可點的開關：左側說明，右側滑塊。
@@ -407,7 +424,120 @@ impl Dashboard {
             )
     }
 
-    fn overview(&self, m: &Model, p: &Palette) -> Div {
+    /// 粉專兌換碼與儲值中心。
+    fn code_card(&self, m: &Model, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let now = chrono::Utc::now().fixed_offset();
+        let body = match &m.history.code {
+            Some(code) if code.is_valid(now) => {
+                let value = code.code.clone();
+                let copied = self.copied.as_deref() == Some(value.as_str());
+                let link = code.link.clone();
+                let left = code.deadline() - now;
+                let left = if left.num_hours() >= 1 {
+                    format!("剩 {} 小時", left.num_hours())
+                } else {
+                    format!("剩 {} 分鐘", left.num_minutes().max(1))
+                };
+                let expiry = format!("可用到 {}（{left}）", code.last_minute());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family("Consolas")
+                            .child(value.clone()),
+                    )
+                    .child(div().text_sm().text_color(p.muted).child(expiry))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(pressable(
+                                p,
+                                "copy-code",
+                                "複製",
+                                true,
+                                true,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                                    this.copied = Some(value.clone());
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(!link.is_empty(), |d| {
+                                d.child(pressable(
+                                    p,
+                                    "open-post",
+                                    "開啟貼文",
+                                    false,
+                                    true,
+                                    move |_, _, cx| cx.open_url(&link),
+                                ))
+                            })
+                            .when(copied, |d| {
+                                d.child(div().text_sm().text_color(p.good).child("已複製"))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("遊戲內：右上角選單 → 設定 → 兌換獎勵"),
+                    )
+            }
+            Some(code) => div().text_sm().text_color(p.muted).child(format!(
+                "{} 已在 {} 過期；新的兌換碼每週三中午在〈週三小確幸〉公布，當天 23:59 前有效",
+                code.code,
+                code.last_minute()
+            )),
+            None => div()
+                .text_sm()
+                .text_color(p.muted)
+                .child("還沒讀到兌換碼；每週三 12:00 起會自動偵測官方粉專"),
+        };
+        card(p, "本週兌換碼").child(body).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .pt_3()
+                .border_t_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(160.))
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child("綁鑿禮包：每週三 08:00～週六 04:59 販售"),
+                )
+                .child(button(
+                    &self.runtime,
+                    p,
+                    "refresh-code",
+                    "重新整理",
+                    Action::RefreshCode,
+                    false,
+                    true,
+                ))
+                .child(pressable(
+                    p,
+                    "open-topup",
+                    "儲值中心",
+                    false,
+                    true,
+                    |_, _, cx| cx.open_url(codes::TOPUP),
+                )),
+        )
+    }
+
+    fn overview(&self, m: &Model, p: &Palette, cx: &mut Context<Self>) -> Div {
         let r = &self.runtime;
         let (status, status_tone) = m.status();
         let (fg, bg) = tone(p, status_tone);
@@ -628,7 +758,13 @@ impl Dashboard {
                     .flex_wrap()
                     .gap_4()
                     .child(div().flex_1().min_w(px(260.)).child(account))
-                    .child(div().flex_1().min_w(px(260.)).child(today)),
+                    .child(div().flex_1().min_w(px(260.)).child(today))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(260.))
+                            .child(self.code_card(m, p, cx)),
+                    ),
             )
     }
 
@@ -927,7 +1063,7 @@ impl Render for Dashboard {
         let m = runtime.model();
         let p = Palette::new(m.settings.theme, m.settings.accent, window.appearance());
         let page = match self.page {
-            Page::Overview => self.overview(&m, &p),
+            Page::Overview => self.overview(&m, &p, cx),
             Page::Log => Self::log(&m, &p),
             Page::Settings => self.settings(&m, &p),
         };
@@ -987,6 +1123,7 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
             cx.new(|cx| Dashboard {
                 runtime: runtime.clone(),
                 page: Page::Overview,
+                copied: None,
                 _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             })
         },

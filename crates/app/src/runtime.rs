@@ -1,6 +1,6 @@
 //! 視窗與匣選單共用同一個背景工作者：綁定、各任務的每日流程與自動更新依序執行，不會同時進行。
 use crate::{
-    binding,
+    binding, codes,
     schedule::{self, Attempt, History, Job, ResultKind, Settings, Task},
     storage::{self, Paths},
     summary::{self, Summary, Tone},
@@ -32,6 +32,8 @@ const UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 const UPDATE_RETRY: Duration = Duration::from_secs(3600);
 /// 開機後稍等網路就緒再檢查更新。
 const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(30);
+/// 啟動後先讀一次兌換碼，讓總覽卡片顯示目前狀態。
+const CODE_FIRST_CHECK: TimeDelta = TimeDelta::seconds(20);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
@@ -58,6 +60,8 @@ pub(crate) enum Action {
     Accent(Accent),
     CheckUpdate,
     InstallUpdate,
+    /// 立刻重新讀取粉專兌換碼。
+    RefreshCode,
 }
 
 /// 更新檢查與安裝的狀態。
@@ -100,6 +104,8 @@ pub(crate) struct Model {
     check_update: bool,
     install_update: bool,
     next_update_check: Instant,
+    /// 下次讀取兌換碼 RSS 的時間；用牆上時間，睡眠喚醒後也不會錯過。
+    next_code_check: DateTime<FixedOffset>,
     pending: Option<updater::Available>,
 }
 
@@ -190,6 +196,7 @@ impl Runtime {
             check_update: false,
             install_update: false,
             next_update_check: Instant::now() + UPDATE_FIRST_CHECK,
+            next_code_check: SystemClock.now() + CODE_FIRST_CHECK,
             pending: None,
         };
         Ok(Arc::new(Self {
@@ -242,6 +249,10 @@ impl Runtime {
                 Ok(())
             }
             Action::InstallUpdate => Ok(()),
+            Action::RefreshCode => {
+                m.next_code_check = SystemClock.now();
+                Ok(())
+            }
             _ => self.change(&mut m, action),
         };
         m.notice = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
@@ -353,6 +364,14 @@ impl Runtime {
                 m = self.model();
                 continue;
             }
+            if now >= m.next_code_check {
+                // 讀 RSS 很快，不標示忙碌，也不擋住手動操作。
+                m.next_code_check = now + TimeDelta::minutes(codes::POLL_MINUTES);
+                drop(m);
+                self.refresh_code();
+                m = self.model();
+                continue;
+            }
             m = self
                 .wake
                 .wait_timeout(m, Duration::from_secs(2))
@@ -376,6 +395,29 @@ impl Runtime {
         }
         m.lines.push(line);
         m.revision += 1;
+    }
+    /// 讀取粉專 RSS 的兌換碼；換新碼時寫入紀錄並保存，再依結果排定下次讀取。
+    fn refresh_code(&self) {
+        let result = codes::fetch();
+        let mut m = self.model();
+        let message = match result {
+            Ok(Some(code)) if m.history.code.as_ref() != Some(&code) => {
+                let message = format!("粉專兌換碼：{}，可用到 {}", code.code, code.last_minute());
+                m.history.code = Some(code);
+                if let Err(e) = storage::save(&self.paths.state, &m.history) {
+                    m.notice = format!("儲存狀態失敗：{e:#}");
+                }
+                Some(message)
+            }
+            Ok(_) => None,
+            Err(e) => Some(format!("讀取兌換碼失敗：{e:#}")),
+        };
+        m.next_code_check = codes::next_check(SystemClock.now(), m.history.code.as_ref());
+        m.revision += 1;
+        drop(m);
+        if let Some(message) = message {
+            self.line(&message);
+        }
     }
     /// 檢查並依設定安裝新版本；成功時啟動新版並要求介面結束。
     fn update(&self) {

@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod binding;
+mod codes;
 mod runtime;
 mod schedule;
 mod storage;

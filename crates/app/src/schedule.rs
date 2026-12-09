@@ -1,4 +1,5 @@
 //! 使用台北牆上時間判斷每個活動的預定執行、補跑及重試。
+use crate::codes::Code;
 use crate::summary::Summary;
 use crate::theme::{Accent, ThemeMode};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeDelta};
@@ -234,6 +235,8 @@ static NEVER_RUN: TaskHistory = TaskHistory {
 #[serde(from = "RawHistory")]
 pub(crate) struct History {
     pub tasks: BTreeMap<Job, TaskHistory>,
+    /// 最近一次從粉專讀到的兌換碼。
+    pub code: Option<Code>,
 }
 
 /// 讀檔用的格式，相容 0.3.0 以前所有活動共用一筆紀錄的狀態檔。
@@ -247,6 +250,8 @@ struct RawHistory {
     success_day: Option<NaiveDate>,
     #[serde(default)]
     binding_day: Option<NaiveDate>,
+    #[serde(default)]
+    code: Option<Code>,
 }
 
 impl From<RawHistory> for History {
@@ -264,7 +269,10 @@ impl From<RawHistory> for History {
                 .map(|&job| (job, shared.clone()))
                 .collect()
         });
-        Self { tasks }
+        Self {
+            tasks,
+            code: raw.code,
+        }
     }
 }
 
