@@ -8,7 +8,8 @@ edition = "2024"
 rust-version = "1.99"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# 只有內嵌瀏覽器把 HWND 交給 WebView2 時需要 unsafe，該處以 #[allow] 個別標明。
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "warn"

@@ -44,6 +44,8 @@ struct School {
     name: String,
     tones: Tones,
     icon: Arc<Image>,
+    /// 側欄的流派人物圖；新流派沒有提供時不顯示。
+    art: Option<Arc<Image>>,
 }
 
 impl Accent {
@@ -62,6 +64,9 @@ impl Accent {
     pub fn icon(self) -> Arc<Image> {
         schools()[self.0].icon.clone()
     }
+    pub fn art(self) -> Option<Arc<Image>> {
+        schools()[self.0].art.clone()
+    }
 }
 
 fn builtin_icon(id: &str) -> Option<&'static [u8]> {
@@ -77,6 +82,23 @@ fn builtin_icon(id: &str) -> Option<&'static [u8]> {
         "chaoguang" => include_bytes!("../assets/schools/chaoguang.png"),
         "canglan" => include_bytes!("../assets/schools/canglan.png"),
         "hongyin" => include_bytes!("../assets/schools/hongyin.png"),
+        _ => return None,
+    })
+}
+/// 內建人物圖取自《逆水寒手游》官方素材，來源見 assets/art/SOURCES.md。
+fn builtin_art(id: &str) -> Option<&'static [u8]> {
+    Some(match id {
+        "suimeng" => include_bytes!("../assets/art/suimeng.png"),
+        "tieyi" => include_bytes!("../assets/art/tieyi.png"),
+        "xuehe" => include_bytes!("../assets/art/xuehe.png"),
+        "shenxiang" => include_bytes!("../assets/art/shenxiang.png"),
+        "suwen" => include_bytes!("../assets/art/suwen.png"),
+        "jiuling" => include_bytes!("../assets/art/jiuling.png"),
+        "longyin" => include_bytes!("../assets/art/longyin.png"),
+        "xuanji" => include_bytes!("../assets/art/xuanji.png"),
+        "chaoguang" => include_bytes!("../assets/art/chaoguang.png"),
+        "canglan" => include_bytes!("../assets/art/canglan.png"),
+        "hongyin" => include_bytes!("../assets/art/hongyin.png"),
         _ => return None,
     })
 }
@@ -97,6 +119,7 @@ struct Entry {
     light: String,
     secondary: String,
     icon_png: Option<String>,
+    art_png: Option<String>,
 }
 fn color(hex: &str) -> Result<u32> {
     ensure!(
@@ -104,6 +127,23 @@ fn color(hex: &str) -> Result<u32> {
         "無效的 RGB 色碼"
     );
     Ok(u32::from_str_radix(hex, 16)?)
+}
+/// 解碼並檢查主題包內以 Base64 編碼的靜態 PNG。
+fn png(encoded: &str, width: u32, height: u32, limit: usize) -> Result<Vec<u8>> {
+    ensure!(encoded.len() <= limit, "圖片過大");
+    let data = STANDARD.decode(encoded)?;
+    let mut reader = png::Decoder::new(Cursor::new(&data)).read_info()?;
+    let info = reader.info();
+    ensure!(
+        info.width == width && info.height == height && info.animation_control.is_none(),
+        "圖片需為 {width}×{height} 靜態 PNG"
+    );
+    reader.next_frame(&mut vec![
+        0;
+        reader.output_buffer_size().context("圖片過大")?
+    ])?;
+    reader.finish()?;
+    Ok(data)
 }
 fn parse(bytes: &[u8]) -> Result<Vec<School>> {
     let pack: Pack = serde_json::from_slice(bytes)?;
@@ -133,30 +173,20 @@ fn parse(bytes: &[u8]) -> Result<Vec<School>> {
             light: color(&e.light)?,
             secondary: color(&e.secondary)?,
         };
-        let png = match e.icon_png {
+        let icon = match e.icon_png {
             None => builtin_icon(&e.id).context("新流派缺少圖示")?.to_vec(),
-            Some(encoded) => {
-                ensure!(encoded.len() <= 512 * 1024, "圖示過大");
-                let data = STANDARD.decode(encoded)?;
-                let mut reader = png::Decoder::new(Cursor::new(&data)).read_info()?;
-                let info = reader.info();
-                ensure!(
-                    info.width == 256 && info.height == 256 && info.animation_control.is_none(),
-                    "圖示需為 256×256 靜態 PNG"
-                );
-                reader.next_frame(&mut vec![
-                    0;
-                    reader.output_buffer_size().context("圖示過大")?
-                ])?;
-                reader.finish()?;
-                data
-            }
+            Some(encoded) => png(&encoded, 256, 256, 512 * 1024).context("流派圖示")?,
+        };
+        let art = match e.art_png {
+            None => builtin_art(&e.id).map(<[u8]>::to_vec),
+            Some(encoded) => Some(png(&encoded, 360, 480, 1024 * 1024).context("流派人物圖")?),
         };
         result.push(School {
             id: e.id,
             name: e.name,
             tones,
-            icon: Arc::new(Image::from_bytes(ImageFormat::Png, png)),
+            icon: Arc::new(Image::from_bytes(ImageFormat::Png, icon)),
+            art: art.map(|png| Arc::new(Image::from_bytes(ImageFormat::Png, png))),
         });
     }
     Ok(result)
@@ -219,5 +249,14 @@ mod tests {
         pack["schools"][11]["icon_png"] = "AAAA".into();
         assert!(install(&path, &serde_json::to_vec(&pack).expect("序列化")).is_err());
         assert_eq!(std::fs::read(&path).expect("讀取主題包"), bytes);
+    }
+
+    #[test]
+    fn every_builtin_school_has_valid_art() {
+        for accent in Accent::all() {
+            let art = builtin_art(accent.key()).expect("內建人物圖");
+            png(&STANDARD.encode(art), 360, 480, usize::MAX).expect("人物圖需為 360×480 PNG");
+            assert!(accent.art().is_some());
+        }
     }
 }

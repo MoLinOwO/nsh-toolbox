@@ -9,9 +9,10 @@ use crate::{
 };
 use anyhow::Result;
 use gpui_kit::{
-    App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, FontWeight, IntoElement,
-    QuitMode, Render, Rgba, Role, ScrollHandle, SharedString, Stateful, Subscription,
-    TitlebarOptions, Toggled, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    AnyWindowHandle, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, FontWeight,
+    Global, IntoElement, ObjectFit, QuitMode, Render, Rgba, Role, ScrollHandle, SharedString,
+    Stateful, Subscription, TitlebarOptions, Toggled, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions,
     base::{Scrollbar, ScrollbarMode},
     div, img, linear_color_stop, linear_gradient,
     prelude::*,
@@ -26,9 +27,9 @@ use tray_icon::{
 
 const TITLE: &str = "逆水寒丨工具箱";
 #[cfg(windows)]
-const FONT: &str = "Microsoft JhengHei UI";
+pub(crate) const FONT: &str = "Microsoft JhengHei UI";
 #[cfg(not(windows))]
-const FONT: &str = "Noto Sans CJK TC";
+pub(crate) const FONT: &str = "Noto Sans CJK TC";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -141,7 +142,7 @@ fn button(
 }
 
 /// 與 [`button`] 相同外觀，點擊時執行任意動作（複製、開網址）。
-fn pressable(
+pub(crate) fn pressable(
     p: &Palette,
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -365,7 +366,35 @@ impl Dashboard {
                 )
                 .child(page.label())
         });
+        // 流派人物圖墊在側欄底部，上下緣淡入側欄底色，狀態卡疊在人物下半身上。
+        let art = m.settings.accent.art().map(|art| {
+            let clear = Rgba { a: 0., ..p.sidebar };
+            div()
+                .absolute()
+                .bottom_0()
+                .left(px(-34.))
+                .w(px(264.))
+                .h(px(352.))
+                .child(
+                    img(art)
+                        .size_full()
+                        .object_fit(ObjectFit::Contain)
+                        .aria_label(format!("{}人物圖", m.settings.accent.label())),
+                )
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    180.,
+                    linear_color_stop(p.sidebar, 0.),
+                    linear_color_stop(clear, 0.3),
+                )))
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    0.,
+                    linear_color_stop(p.sidebar, 0.),
+                    linear_color_stop(clear, 0.35),
+                )))
+        });
         div()
+            .relative()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -376,6 +405,7 @@ impl Dashboard {
             .bg(p.sidebar)
             .border_r_1()
             .border_color(p.border)
+            .children(art)
             .child(
                 div()
                     .flex()
@@ -554,8 +584,27 @@ impl Dashboard {
         )
     }
 
-    /// 儲值中心捷徑；付款由使用者在網頁自行完成。
-    fn topup_card(p: &Palette) -> Div {
+    /// 儲值中心捷徑；付款由使用者在網頁自行完成。Windows 以內嵌瀏覽器開啟。
+    fn topup_card(runtime: &Arc<Runtime>, p: &Palette) -> Div {
+        #[cfg(windows)]
+        let open = {
+            let runtime = runtime.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                if let Err(e) = crate::browser::open(&runtime, cx) {
+                    let mut m = runtime.model();
+                    m.notice = format!("無法開啟內嵌瀏覽器，改用系統瀏覽器：{e:#}");
+                    m.revision += 1;
+                    drop(m);
+                    cx.open_url(codes::TOPUP);
+                }
+            }
+        };
+        // ponytail: Linux 的 WebKitGTK 需要 GTK 事件迴圈，與 GPUI 不相容；先沿用系統瀏覽器。
+        #[cfg(not(windows))]
+        let open = {
+            let _ = runtime;
+            |_: &ClickEvent, _: &mut Window, cx: &mut App| cx.open_url(codes::TOPUP)
+        };
         card(p, "儲值中心")
             .child(
                 div()
@@ -569,7 +618,7 @@ impl Dashboard {
                 "開啟儲值中心",
                 false,
                 true,
-                |_, _, cx| cx.open_url(codes::TOPUP),
+                open,
             )))
     }
 
@@ -677,6 +726,14 @@ impl Dashboard {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(a.role.clone().unwrap_or_else(|| "尚未綁定角色".into())),
             )
+            .when_some(a.uid.clone(), |d, uid| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .child(format!("角色 UID　{uid}")),
+                )
+            })
             .when_some(a.server.clone(), |d, server| {
                 d.child(
                     div()
@@ -820,7 +877,7 @@ impl Dashboard {
                             .flex_col()
                             .gap_4()
                             .child(self.code_card(m, p, cx))
-                            .child(Self::topup_card(p))
+                            .child(Self::topup_card(r, p))
                             .child(account),
                     ),
             )
@@ -1229,12 +1286,19 @@ impl Render for Dashboard {
     }
 }
 
+/// 主視窗；另有儲值中心視窗時，用它找回主視窗。
+struct MainWindow(AnyWindowHandle);
+impl Global for MainWindow {}
+
 fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
-    if let Some(window) = cx.windows().first() {
-        window.update(cx, |_, window, _| window.activate_window())?;
+    if let Some(&MainWindow(handle)) = cx.try_global::<MainWindow>()
+        && handle
+            .update(cx, |_, window, _| window.activate_window())
+            .is_ok()
+    {
         return Ok(());
     }
-    gpui_kit::open_window(
+    let (handle, _) = gpui_kit::open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -1260,6 +1324,7 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
             })
         },
     )?;
+    cx.set_global(MainWindow(handle));
     Ok(())
 }
 
