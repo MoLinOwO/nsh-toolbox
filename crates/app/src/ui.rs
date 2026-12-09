@@ -4,7 +4,7 @@ use crate::{
     runtime::{Action, Model, Runtime, UpdateState},
     schedule::Job,
     summary::Tone,
-    theme::{Accent, Group, Palette, ThemeMode},
+    theme::{Accent, Group, Palette, ThemeMode, puppies},
     updater,
 };
 use anyhow::Result;
@@ -59,7 +59,19 @@ struct Dashboard {
     copied: Option<String>,
     /// 已套用到視窗的霧化玻璃設定；設定改變時才重新套用。
     glass: Option<bool>,
+    /// 血河小狗主題這次開啟要用哪幾隻小狗。
+    puppy_seed: usize,
     _appearance: Subscription,
+}
+
+impl Dashboard {
+    /// 血河小狗主題時，第 `slot` 個位置的小狗；同一次開啟的各位置不會重複。
+    fn puppy(&self, accent: Accent, slot: usize) -> Option<Arc<gpui_kit::Image>> {
+        let list = puppies();
+        // 7 隻小狗、間隔 3：前 7 個位置都不同。
+        (accent == Accent::XuehePuppy)
+            .then(|| list[(self.puppy_seed + slot * 3) % list.len()].clone())
+    }
 }
 
 fn tone(p: &Palette, tone: Tone) -> (Rgba, Rgba) {
@@ -400,6 +412,15 @@ impl Dashboard {
             )
             .children(nav)
             .child(div().flex_1())
+            .when_some(self.puppy(m.settings.accent, 1), |d, dog| {
+                d.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .pb_2()
+                        .child(img(dog).size(px(120.))),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -604,6 +625,9 @@ impl Dashboard {
                         .size(px(96.))
                         .opacity(0.18),
                 )
+            })
+            .when_some(self.puppy(m.settings.accent, 0), |d, dog| {
+                d.child(img(dog).absolute().bottom_2().right_4().size(px(140.)))
             })
             .child(
                 div()
@@ -813,7 +837,20 @@ impl Dashboard {
                     .flex_wrap()
                     .gap_4()
                     .items_start()
-                    .child(div().flex_1().min_w(px(300.)).child(today))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(300.))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(today)
+                            .when_some(self.puppy(m.settings.accent, 2), |d, dog| {
+                                d.child(
+                                    div().flex().justify_center().child(img(dog).size(px(170.))),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1205,9 +1242,18 @@ impl Render for Dashboard {
                             .p_6()
                             .child(
                                 div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.page.label()),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(self.page.label()),
+                                    )
+                                    .when_some(self.puppy(m.settings.accent, 3), |d, dog| {
+                                        d.child(img(dog).size(px(56.)))
+                                    }),
                             )
                             .child(page),
                     ),
@@ -1241,6 +1287,9 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
                 page: Page::Overview,
                 copied: None,
                 glass: None,
+                puppy_seed: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |t| t.subsec_nanos() as usize),
                 _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             })
         },

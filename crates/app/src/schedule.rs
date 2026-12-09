@@ -107,7 +107,7 @@ struct RawSettings {
     autostart: bool,
     #[serde(default)]
     theme: ThemeMode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_accent")]
     accent: Accent,
     #[serde(default = "enabled")]
     auto_update: bool,
@@ -163,6 +163,12 @@ impl Settings {
 
 fn enabled() -> bool {
     true
+}
+
+/// 已移除的主題（例如 0.3.x 的 Q版阮阮）讀成預設主題，不讓整份設定檔讀取失敗。
+fn known_accent<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Accent, D::Error> {
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 mod hhmm {
@@ -426,6 +432,9 @@ mod tests {
         );
         let clamped: Settings = serde_json::from_str(r#"{"tickets":9}"#).expect("張數超出範圍");
         assert_eq!(clamped.tickets, MAX_TICKETS);
+        let removed: Settings =
+            serde_json::from_str(r#"{"accent":"ruanruan"}"#).expect("已移除的主題不應讀取失敗");
+        assert_eq!(removed.accent, Accent::default());
 
         let day = at("00:00").date_naive();
         let history: History =

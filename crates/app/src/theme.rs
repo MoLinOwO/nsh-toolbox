@@ -1,8 +1,7 @@
 //! 介面主題：淺色、深色或跟隨系統，搭配強調色（基本色、台服流派、特殊主題）與霧化玻璃。
-use gpui_kit::{Rgba, WindowAppearance, rgb, rgba};
+use gpui_kit::{Image, ImageFormat, Rgba, WindowAppearance, rgb, rgba};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// 明暗模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +68,6 @@ pub(crate) enum Accent {
     Canglan,
     Hongyin,
     XuehePuppy,
-    Ruanruan,
 }
 
 /// 一個強調色的三種顏色。
@@ -91,7 +89,7 @@ const fn tones(dark: u32, light: u32, secondary: u32) -> Tones {
 }
 
 impl Accent {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 18] = [
         Self::Suimeng,
         Self::Tieyi,
         Self::Xuehe,
@@ -104,7 +102,6 @@ impl Accent {
         Self::Canglan,
         Self::Hongyin,
         Self::XuehePuppy,
-        Self::Ruanruan,
         Self::Jade,
         Self::Indigo,
         Self::Crimson,
@@ -121,7 +118,7 @@ impl Accent {
             | Self::Amber
             | Self::Wisteria
             | Self::Ink => Group::Basic,
-            Self::XuehePuppy | Self::Ruanruan => Group::Special,
+            Self::XuehePuppy => Group::Special,
             _ => Group::School,
         }
     }
@@ -146,7 +143,6 @@ impl Accent {
             Self::Canglan => "滄瀾",
             Self::Hongyin => "鴻音",
             Self::XuehePuppy => "血河小狗",
-            Self::Ruanruan => "Q版阮阮",
         }
     }
 
@@ -170,7 +166,6 @@ impl Accent {
             Self::Canglan => "canglan",
             Self::Hongyin => "hongyin",
             Self::XuehePuppy => "xuehepuppy",
-            Self::Ruanruan => "ruanruan",
         }
     }
 
@@ -195,72 +190,61 @@ impl Accent {
             Self::Canglan => tones(0x533fe4, 0x3e2bc4, 0xb9c2f5),
             Self::Hongyin => tones(0xfacb0c, 0xb58a00, 0xb5532a),
             Self::XuehePuppy => tones(0xe8584f, 0xb8261f, 0xfff4e6),
-            Self::Ruanruan => tones(0xc8a48c, 0x7e5e49, 0xf7f1ea),
         }
     }
 
-    /// 本機圖標的檔名（不含副檔名）。
-    fn icon_name(self) -> Option<&'static str> {
-        (self.group() == Group::School).then(|| self.label())
+    /// 流派圖標（已去背、置中成 256×256）。
+    fn icon_png(self) -> Option<&'static [u8]> {
+        Some(match self {
+            Self::Suimeng => include_bytes!("../assets/schools/suimeng.png"),
+            Self::Tieyi => include_bytes!("../assets/schools/tieyi.png"),
+            Self::Xuehe => include_bytes!("../assets/schools/xuehe.png"),
+            Self::Shenxiang => include_bytes!("../assets/schools/shenxiang.png"),
+            Self::Suwen => include_bytes!("../assets/schools/suwen.png"),
+            Self::Jiuling => include_bytes!("../assets/schools/jiuling.png"),
+            Self::Longyin => include_bytes!("../assets/schools/longyin.png"),
+            Self::Xuanji => include_bytes!("../assets/schools/xuanji.png"),
+            Self::Chaoguang => include_bytes!("../assets/schools/chaoguang.png"),
+            Self::Canglan => include_bytes!("../assets/schools/canglan.png"),
+            Self::Hongyin => include_bytes!("../assets/schools/hongyin.png"),
+            _ => return None,
+        })
     }
 
-    /// 本機找到的流派圖標。
-    pub fn icon(self) -> Option<PathBuf> {
+    /// 流派圖標；基本色與特殊主題沒有。
+    pub fn icon(self) -> Option<Arc<Image>> {
+        static ICONS: OnceLock<Vec<Option<Arc<Image>>>> = OnceLock::new();
         let index = Self::ALL.iter().position(|a| *a == self)?;
-        icons()[index].clone()
+        ICONS.get_or_init(|| {
+            Self::ALL
+                .iter()
+                .map(|accent| accent.icon_png().map(png))
+                .collect()
+        })[index]
+            .clone()
     }
 }
 
-/// 找圖標的資料夾：程式資料夾的 icons，以及桌面的「逆水寒素材」。
-// ponytail: 流派圖標是官方美術，不放進公開 repo；只讀使用者本機的檔案，找不到就顯示色塊。
-fn icon_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(local).join("nsh-benefits").join("icons"));
-    }
-    #[cfg(not(windows))]
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/nsh-benefits/icons"));
-    }
-    if let Some(desktop) = desktop() {
-        let assets = desktop.join("逆水寒素材");
-        // Discord 資料夾只有玄機、潮光兩張同名圖，且是透明背景；圖標資料夾的潮光帶黑底。
-        dirs.push(assets.join("Discord"));
-        dirs.push(assets.join("圖標"));
-    }
-    dirs
+fn png(bytes: &'static [u8]) -> Arc<Image> {
+    Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
 }
 
-#[cfg(windows)]
-fn desktop() -> Option<PathBuf> {
-    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-    let key = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
-        .ok()?;
-    key.get_value::<String, _>("Desktop")
-        .ok()
-        .map(PathBuf::from)
-}
-
-#[cfg(not(windows))]
-fn desktop() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Desktop"))
-}
-
-fn icons() -> &'static [Option<PathBuf>] {
-    static ICONS: OnceLock<Vec<Option<PathBuf>>> = OnceLock::new();
-    ICONS.get_or_init(|| {
-        let dirs = icon_dirs();
-        Accent::ALL
-            .iter()
-            .map(|accent| {
-                let name = accent.icon_name()?;
-                dirs.iter()
-                    .map(|dir| dir.join(format!("{name}.png")))
-                    .find(|path| path.is_file())
-            })
-            .collect()
+/// 血河小狗主題放在視窗各處的小狗（取自台服官方宣傳圖，已去背）。
+pub(crate) fn puppies() -> &'static [Arc<Image>] {
+    static PUPPIES: OnceLock<Vec<Arc<Image>>> = OnceLock::new();
+    PUPPIES.get_or_init(|| {
+        [
+            include_bytes!("../assets/puppy/sunglasses.png").as_slice(),
+            include_bytes!("../assets/puppy/sword_jump.png"),
+            include_bytes!("../assets/puppy/sword_cape.png"),
+            include_bytes!("../assets/puppy/green_robe.png"),
+            include_bytes!("../assets/puppy/sitting_big.png"),
+            include_bytes!("../assets/puppy/hug.png"),
+            include_bytes!("../assets/puppy/plush.png"),
+        ]
+        .into_iter()
+        .map(png)
+        .collect()
     })
 }
 
@@ -453,6 +437,13 @@ mod tests {
             .filter(|a| a.group() == Group::School)
             .count();
         assert_eq!(schools, 11);
+        assert!(
+            Accent::ALL
+                .iter()
+                .filter(|a| a.group() == Group::School)
+                .all(|a| a.icon().is_some())
+        );
+        assert_eq!(puppies().len(), 7);
         let opaque = Palette::new(
             ThemeMode::Light,
             Accent::Suwen,
