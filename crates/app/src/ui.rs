@@ -10,9 +10,12 @@ use crate::{
 use anyhow::Result;
 use gpui_kit::{
     App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, FontWeight, IntoElement,
-    QuitMode, Render, Rgba, Role, SharedString, Stateful, Subscription, TitlebarOptions, Toggled,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div, img, linear_color_stop,
-    linear_gradient, prelude::*, px, size,
+    QuitMode, Render, Rgba, Role, ScrollHandle, SharedString, Stateful, Subscription,
+    TitlebarOptions, Toggled, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    base::{Scrollbar, ScrollbarMode},
+    div, img, linear_color_stop, linear_gradient,
+    prelude::*,
+    px, size,
 };
 use nsh_benefits_core::WindowState;
 use std::{sync::Arc, time::Duration};
@@ -55,6 +58,8 @@ impl Page {
 struct Dashboard {
     runtime: Arc<Runtime>,
     page: Page,
+    /// 每個頁面各自的捲動位置，切換頁面時不互相影響。
+    scroll: [ScrollHandle; 3],
     /// 剛複製到剪貼簿的兌換碼，用來顯示「已複製」。
     copied: Option<String>,
     /// 已套用到視窗的霧化玻璃設定；設定改變時才重新套用。
@@ -1174,6 +1179,7 @@ impl Render for Dashboard {
             Page::Settings => self.settings(&m, &p),
         };
         let sidebar = self.sidebar(&m, &p, cx);
+        let scroll = &self.scroll[self.page as usize];
         div()
             .flex()
             .size_full()
@@ -1183,26 +1189,41 @@ impl Render for Dashboard {
             .child(sidebar)
             .child(
                 div()
-                    .id("content")
+                    .relative()
                     .flex_1()
                     .h_full()
-                    .overflow_y_scroll()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_4()
-                            .p_6()
+                            .id(("content", self.page as usize))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(scroll)
                             .child(
                                 div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.page.label()),
-                            )
-                            .when(!m.notice.is_empty(), |d| {
-                                d.child(banner(m.notice.clone(), p.warn, p.warn_soft))
-                            })
-                            .child(page),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_4()
+                                    .p_6()
+                                    .child(
+                                        div()
+                                            .text_xl()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(self.page.label()),
+                                    )
+                                    .when(!m.notice.is_empty(), |d| {
+                                        d.child(banner(m.notice.clone(), p.warn, p.warn_soft))
+                                    })
+                                    .child(page),
+                            ),
+                    )
+                    .child(
+                        Scrollbar::vertical(scroll)
+                            .mode(ScrollbarMode::Always)
+                            .styles(|s| {
+                                s.thumb(|t| t.bg(p.muted).radius(px(3.)))
+                                    .thumb_hover(|t| t.bg(p.accent).radius(px(4.)))
+                                    .thumb_active(|t| t.bg(p.accent).radius(px(4.)))
+                            }),
                     ),
             )
     }
@@ -1232,6 +1253,7 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
             cx.new(|cx| Dashboard {
                 runtime: runtime.clone(),
                 page: Page::Overview,
+                scroll: Default::default(),
                 copied: None,
                 glass: None,
                 _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
