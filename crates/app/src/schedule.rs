@@ -90,6 +90,8 @@ pub(crate) struct Settings {
     pub auto_update: bool,
     /// 二週年每日抽獎投入張數（1～5）。
     pub tickets: u64,
+    /// 視窗使用霧化玻璃背景。
+    pub glass: bool,
 }
 
 /// 讀檔用的格式，相容 0.3.0 以前三個活動共用一個 `time` 的設定檔。
@@ -111,6 +113,8 @@ struct RawSettings {
     auto_update: bool,
     #[serde(default = "max_tickets")]
     tickets: u64,
+    #[serde(default = "enabled")]
+    glass: bool,
 }
 
 fn max_tickets() -> u64 {
@@ -143,6 +147,7 @@ impl From<RawSettings> for Settings {
             accent: raw.accent,
             auto_update: raw.auto_update,
             tickets: raw.tickets.clamp(1, MAX_TICKETS),
+            glass: raw.glass,
         }
     }
 }
@@ -193,6 +198,7 @@ impl Default for Settings {
             accent: Accent::Jade,
             auto_update: true,
             tickets: MAX_TICKETS,
+            glass: true,
         }
         .into()
     }

@@ -4,14 +4,15 @@ use crate::{
     runtime::{Action, Model, Runtime, UpdateState},
     schedule::Job,
     summary::Tone,
-    theme::{Accent, Palette, ThemeMode},
+    theme::{Accent, Group, Palette, ThemeMode},
     updater,
 };
 use anyhow::Result;
 use gpui_kit::{
     App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Div, FontWeight, IntoElement,
     QuitMode, Render, Rgba, Role, SharedString, Stateful, Subscription, TitlebarOptions, Toggled,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div, img, linear_color_stop,
+    linear_gradient, prelude::*, px, size,
 };
 use nsh_benefits_core::WindowState;
 use std::{sync::Arc, time::Duration};
@@ -56,6 +57,8 @@ struct Dashboard {
     page: Page,
     /// 剛複製到剪貼簿的兌換碼，用來顯示「已複製」。
     copied: Option<String>,
+    /// 已套用到視窗的霧化玻璃設定；設定改變時才重新套用。
+    glass: Option<bool>,
     _appearance: Subscription,
 }
 
@@ -88,7 +91,8 @@ fn card(p: &Palette, title: &'static str) -> Div {
         .flex_col()
         .gap_3()
         .p_4()
-        .rounded_lg()
+        .rounded_xl()
+        .shadow_sm()
         .bg(p.surface)
         .border_1()
         .border_color(p.border)
@@ -367,11 +371,19 @@ impl Dashboard {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_md()
-                            .bg(p.accent)
+                            .rounded_lg()
                             .text_color(p.on_accent)
                             .font_weight(FontWeight::BOLD)
-                            .child("逆"),
+                            .map(|d| match m.settings.accent.icon() {
+                                Some(icon) => d.bg(p.accent_soft).child(img(icon).size(px(24.))),
+                                None => d
+                                    .bg(linear_gradient(
+                                        135.,
+                                        linear_color_stop(p.accent, 0.),
+                                        linear_color_stop(p.secondary, 1.),
+                                    ))
+                                    .child("逆"),
+                            }),
                     )
                     .child(
                         div()
@@ -557,14 +569,42 @@ impl Dashboard {
         let (status, status_tone) = m.status();
         let (fg, bg) = tone(p, status_tone);
         let hero = div()
+            .relative()
             .flex()
             .flex_col()
             .gap_4()
             .p_5()
-            .rounded_lg()
-            .bg(p.surface)
+            .rounded_xl()
+            .shadow_md()
+            .bg(linear_gradient(
+                120.,
+                linear_color_stop(
+                    Rgba {
+                        a: 0.24,
+                        ..p.accent
+                    },
+                    0.,
+                ),
+                linear_color_stop(
+                    Rgba {
+                        a: 0.04,
+                        ..p.accent
+                    },
+                    1.,
+                ),
+            ))
             .border_1()
             .border_color(p.border)
+            .when_some(m.settings.accent.icon(), |d, icon| {
+                d.child(
+                    img(icon)
+                        .absolute()
+                        .top_4()
+                        .right_5()
+                        .size(px(96.))
+                        .opacity(0.18),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -955,19 +995,13 @@ impl Dashboard {
                 .on_click(move |_, _, _| runtime.act(Action::Theme(mode)))
                 .child(mode.label())
         });
-        let accents = Accent::ALL.map(|accent| {
+        let swatch = |accent: Accent| {
             let selected = s.accent == accent;
             let runtime = r.clone();
-            let id: &'static str = match accent {
-                Accent::Jade => "accent-jade",
-                Accent::Indigo => "accent-indigo",
-                Accent::Crimson => "accent-crimson",
-                Accent::Amber => "accent-amber",
-                Accent::Wisteria => "accent-wisteria",
-                Accent::Ink => "accent-ink",
-            };
+            let id = SharedString::from(format!("accent-{}", accent.key()));
+            let focus = p.accent;
             div()
-                .id(id)
+                .id(id.clone())
                 .role(Role::RadioButton)
                 .aria_label(accent.label())
                 .aria_selected(selected)
@@ -979,15 +1013,39 @@ impl Dashboard {
                 .flex_col()
                 .items_center()
                 .gap_1()
+                .w(px(60.))
+                .p_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .focus(move |st| st.border_color(focus))
+                .when(selected, |d| d.bg(p.accent_soft))
                 .on_click(move |_, _, _| runtime.act(Action::Accent(accent)))
                 .child(
                     div()
-                        .size_8()
+                        .size_10()
                         .rounded_full()
                         .border_2()
                         .border_color(if selected { p.text } else { p.border })
                         .p(px(3.))
-                        .child(div().size_full().rounded_full().bg(p.swatch(accent))),
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .map(|d| match accent.icon() {
+                                    Some(icon) => d
+                                        .bg(if p.dark { p.neutral_soft } else { p.surface })
+                                        .child(img(icon).size(px(24.))),
+                                    None => d.bg(linear_gradient(
+                                        135.,
+                                        linear_color_stop(p.swatch(accent), 0.),
+                                        linear_color_stop(Palette::swatch_secondary(accent), 1.),
+                                    )),
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -995,8 +1053,32 @@ impl Dashboard {
                         .text_color(if selected { p.text } else { p.muted })
                         .child(accent.label()),
                 )
+        };
+        let groups = Group::ALL.map(|group| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_xs().text_color(p.muted).child(group.label()))
+                .child(
+                    div().flex().flex_wrap().gap_1().children(
+                        Accent::ALL
+                            .into_iter()
+                            .filter(|accent| accent.group() == group)
+                            .map(swatch),
+                    ),
+                )
         });
         let appearance = card(p, "外觀")
+            .child(switch(
+                r,
+                p,
+                "glass",
+                "霧化玻璃",
+                "視窗背景半透明並模糊桌面；不支援的系統會顯示一般背景",
+                s.glass,
+                Action::Glass,
+            ))
             .child(div().text_sm().child("明暗模式"))
             .child(
                 div()
@@ -1008,8 +1090,8 @@ impl Dashboard {
                     .max_w(px(360.))
                     .children(modes),
             )
-            .child(div().text_sm().child("強調色"))
-            .child(div().flex().flex_wrap().gap_4().children(accents));
+            .child(div().text_sm().child("主題"))
+            .children(groups);
 
         let working = matches!(m.update, UpdateState::Checking | UpdateState::Installing(_));
         let update = card(p, "更新")
@@ -1081,7 +1163,21 @@ impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let runtime = self.runtime.clone();
         let m = runtime.model();
-        let p = Palette::new(m.settings.theme, m.settings.accent, window.appearance());
+        let glass = m.settings.glass;
+        if self.glass != Some(glass) {
+            window.set_background_appearance(if glass {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            });
+            self.glass = Some(glass);
+        }
+        let p = Palette::new(
+            m.settings.theme,
+            m.settings.accent,
+            window.appearance(),
+            glass,
+        );
         let page = match self.page {
             Page::Overview => self.overview(&m, &p, cx),
             Page::Log => Self::log(&m, &p),
@@ -1144,6 +1240,7 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
                 runtime: runtime.clone(),
                 page: Page::Overview,
                 copied: None,
+                glass: None,
                 _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             })
         },

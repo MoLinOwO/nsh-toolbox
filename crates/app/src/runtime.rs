@@ -47,6 +47,8 @@ pub(crate) enum Action {
     Pause,
     Autostart,
     AutoUpdate,
+    /// 切換霧化玻璃背景。
+    Glass,
     /// 切換單一任務的排程開關。
     Toggle(Job),
     HourUp(Job),
@@ -271,6 +273,7 @@ impl Runtime {
         match action {
             Action::Pause => s.paused = !s.paused,
             Action::AutoUpdate => s.auto_update = !s.auto_update,
+            Action::Glass => s.glass = !s.glass,
             Action::Autostart => {
                 s.autostart = !s.autostart;
                 storage::autostart(s.autostart)?;
