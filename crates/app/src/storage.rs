@@ -149,7 +149,7 @@ pub(crate) fn autostart(enable: bool) -> Result<()> {
             .replace('\\', "\\\\");
         replace(
             &path,
-            format!("[Desktop Entry]\nType=Application\nName=逆水寒福利\nExec=\"{escaped}\"\n")
+            format!("[Desktop Entry]\nType=Application\nName=逆水寒丨工具箱\nExec=\"{escaped}\"\n")
                 .as_bytes(),
         )?;
     } else if let Err(e) = fs::remove_file(path)
