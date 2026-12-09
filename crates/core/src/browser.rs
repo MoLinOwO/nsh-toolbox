@@ -29,7 +29,7 @@ use crate::token;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const COOKIE_DOMAIN: &str = ".swordofjustice.com";
 
@@ -92,7 +92,7 @@ impl fmt::Debug for Cdp {
     }
 }
 
-fn browser_error(message: impl Into<String>) -> Error {
+pub(crate) fn browser_error(message: impl Into<String>) -> Error {
     Error::Browser(message.into())
 }
 
@@ -269,7 +269,7 @@ pub fn connect(endpoint: &Endpoint) -> Result<Cdp> {
     })
 }
 
-fn deadline_after(duration: Duration) -> Result<Instant> {
+pub(crate) fn deadline_after(duration: Duration) -> Result<Instant> {
     Instant::now()
         .checked_add(duration)
         .ok_or_else(|| browser_error("CDP 等待時間超出範圍"))
@@ -392,11 +392,11 @@ fn command_result(method: &str, mut response: Value) -> Result<Value> {
         .ok_or_else(|| browser_error(format!("CDP {method} 缺少執行結果")))
 }
 
-fn create_page(cdp: &mut Cdp) -> Result<Value> {
+pub(crate) fn create_page(cdp: &mut Cdp) -> Result<Value> {
     Ok(cdp.send("Target.createTarget", json!({"url": "about:blank"}), None)?["targetId"].take())
 }
 
-fn attach_page(cdp: &mut Cdp, target: &Value) -> Result<String> {
+pub(crate) fn attach_page(cdp: &mut Cdp, target: &Value) -> Result<String> {
     let target = target
         .as_str()
         .ok_or_else(|| browser_error("CDP 缺少分頁 targetId"))?;
@@ -516,7 +516,7 @@ fn page_origin(site: Site) -> Result<String> {
     Ok(format!("{scheme}://{authority}"))
 }
 
-fn evaluate(
+pub(crate) fn evaluate(
     cdp: &mut Cdp,
     session: &str,
     expression: &str,

@@ -1,6 +1,7 @@
 //! 主視窗：左側導覽（總覽／紀錄／設定）、可自訂主題，以及原生系統匣選單。
 use crate::{
-    runtime::{Action, Model, Runtime, UpdateState, short_name},
+    runtime::{Action, Model, Runtime, UpdateState},
+    schedule::Job,
     summary::Tone,
     theme::{Accent, Palette, ThemeMode},
     updater,
@@ -11,7 +12,7 @@ use gpui_kit::{
     SharedString, Stateful, Subscription, TitlebarOptions, Toggled, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, size,
 };
-use nsh_benefits_core::{Site, WindowState};
+use nsh_benefits_core::WindowState;
 use std::{sync::Arc, time::Duration};
 use tray_icon::{
     Icon, TrayIconBuilder,
@@ -542,11 +543,11 @@ impl Dashboard {
 
         let now = chrono::Utc::now().fixed_offset();
         let today = card(p, "今日任務").children(m.settings.tasks.iter().map(|task| {
-            let site = task.site;
-            let name = short_name(site);
+            let job = task.job;
+            let name = job.name();
             let (label, state_tone) = m.task_state(task);
             let (fg, bg) = tone(p, state_tone);
-            let open = site.window_state(now) == WindowState::Active;
+            let open = job.window_state(now) == WindowState::Active;
             div()
                 .flex()
                 .flex_col()
@@ -577,16 +578,16 @@ impl Dashboard {
                             button(
                                 r,
                                 p,
-                                format!("run-{}", site.key()),
+                                format!("run-{}", job.key()),
                                 "執行",
-                                Action::RunSite(site),
+                                Action::RunJob(job),
                                 false,
                                 open && !m.busy,
                             )
                             .aria_label(format!("立即執行{name}")),
                         ),
                 )
-                .children(m.task_summary(site).iter().map(|row| {
+                .children(m.task_summary(job).iter().map(|row| {
                     let text = if row.title == name {
                         row.detail.clone()
                     } else {
@@ -667,13 +668,16 @@ impl Dashboard {
                 Action::Pause,
             ))
             .children(s.tasks.iter().map(|task| {
-                let site = task.site;
-                let name = short_name(site);
-                let key = site.key();
-                let hint = match site {
-                    Site::Vip => "會員中心簽到與福利，每天台北時間",
-                    Site::Official => "週三小確幸簽到，每天台北時間",
-                    Site::Anniversary2026 => "活動獎勵與每日抽獎（張數 1～5），每天台北時間",
+                let job = task.job;
+                let name = job.name();
+                let key = job.key();
+                let hint = match job {
+                    Job::Vip => "會員中心簽到與福利，每天台北時間",
+                    Job::Official => "週三小確幸簽到，每天台北時間",
+                    Job::Anniversary2026 => "活動獎勵與每日抽獎（張數 1～5），每天台北時間",
+                    Job::Discord => {
+                        "用專用瀏覽器按「小寒」的簽到按鈕；需先登入 Discord，違反 Discord 規則可能被限制帳號"
+                    }
                 };
                 div()
                     .flex()
@@ -689,7 +693,7 @@ impl Dashboard {
                         name,
                         hint,
                         task.enabled,
-                        Action::Toggle(site),
+                        Action::Toggle(job),
                     ))
                     .child(
                         div()
@@ -704,7 +708,7 @@ impl Dashboard {
                                 "時",
                                 task.time.format("%H").to_string(),
                                 &format!("{key}-hour"),
-                                [Action::HourDown(site), Action::HourUp(site)],
+                                [Action::HourDown(job), Action::HourUp(job)],
                             ))
                             .child(stepper(
                                 r,
@@ -713,9 +717,9 @@ impl Dashboard {
                                 "分",
                                 task.time.format("%M").to_string(),
                                 &format!("{key}-minute"),
-                                [Action::MinuteDown(site), Action::MinuteUp(site)],
+                                [Action::MinuteDown(job), Action::MinuteUp(job)],
                             ))
-                            .when(site == Site::Anniversary2026, |d| {
+                            .when(job == Job::Anniversary2026, |d| {
                                 d.child(stepper(
                                     r,
                                     p,
@@ -724,6 +728,17 @@ impl Dashboard {
                                     s.tickets.to_string(),
                                     "lottery-tickets",
                                     [Action::TicketsDown, Action::TicketsUp],
+                                ))
+                            })
+                            .when(job == Job::Discord, |d| {
+                                d.child(button(
+                                    r,
+                                    p,
+                                    "discord-login",
+                                    "登入 Discord",
+                                    Action::DiscordLogin,
+                                    false,
+                                    !m.busy,
                                 ))
                             }),
                     )

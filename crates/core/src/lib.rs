@@ -8,6 +8,7 @@ mod bind;
 pub mod browser;
 mod clock;
 pub mod daily;
+pub mod discord;
 mod error;
 mod http;
 pub mod lottery;

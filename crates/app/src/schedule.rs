@@ -2,7 +2,7 @@
 use crate::summary::Summary;
 use crate::theme::{Accent, ThemeMode};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeDelta};
-use nsh_benefits_core::{Site, lottery::MAX_TICKETS, taipei};
+use nsh_benefits_core::{Site, WindowState, lottery::MAX_TICKETS, taipei};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -12,10 +12,64 @@ fn default_time() -> NaiveTime {
     NaiveTime::from_hms_opt(0, 10, 0).expect("有效的預設時間")
 }
 
-/// 單一活動的每日排程。
+/// 每日任務：三個官網活動與 Discord 簽到。名稱與官網活動的 session 鍵相同。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Job {
+    Vip,
+    Official,
+    Anniversary2026,
+    Discord,
+}
+
+impl Job {
+    pub const ALL: [Self; 4] = [
+        Self::Vip,
+        Self::Official,
+        Self::Anniversary2026,
+        Self::Discord,
+    ];
+
+    /// 對應的官網活動；Discord 簽到沒有。
+    pub fn site(self) -> Option<Site> {
+        match self {
+            Self::Vip => Some(Site::Vip),
+            Self::Official => Some(Site::Official),
+            Self::Anniversary2026 => Some(Site::Anniversary2026),
+            Self::Discord => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Vip => "vip",
+            Self::Official => "official",
+            Self::Anniversary2026 => "anniversary2026",
+            Self::Discord => "discord",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Vip => "會員中心",
+            Self::Official => "週三小確幸",
+            Self::Anniversary2026 => "二週年活動",
+            Self::Discord => "Discord 簽到",
+        }
+    }
+
+    /// 臨時活動的開放狀態；常設活動與 Discord 永遠開放。
+    pub fn window_state(self, now: Stamp) -> WindowState {
+        self.site()
+            .map_or(WindowState::Active, |site| site.window_state(now))
+    }
+}
+
+/// 單一任務的每日排程。
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Task {
-    pub site: Site,
+    #[serde(rename = "site")]
+    pub job: Job,
     #[serde(with = "hhmm")]
     pub time: NaiveTime,
     pub enabled: bool,
@@ -24,7 +78,7 @@ pub(crate) struct Task {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(from = "RawSettings")]
 pub(crate) struct Settings {
-    /// 依 [`Site::ALL`] 順序，每個活動一筆。
+    /// 依 [`Job::ALL`] 順序，每個任務一筆。
     pub tasks: Vec<Task>,
     /// 全部排程的總開關；手動執行不受影響。
     pub paused: bool,
@@ -65,17 +119,18 @@ fn max_tickets() -> u64 {
 impl From<RawSettings> for Settings {
     fn from(raw: RawSettings) -> Self {
         let time = raw.time.unwrap_or_else(default_time);
-        let tasks = Site::ALL
+        let tasks = Job::ALL
             .iter()
-            .map(|&site| {
+            .map(|&job| {
                 raw.tasks
                     .iter()
-                    .find(|task| task.site == site)
+                    .find(|task| task.job == job)
                     .copied()
                     .unwrap_or(Task {
-                        site,
+                        job,
                         time,
-                        enabled: true,
+                        // Discord 簽到需要使用者自行登入並同意風險，預設關閉。
+                        enabled: job != Job::Discord,
                     })
             })
             .collect();
@@ -92,11 +147,11 @@ impl From<RawSettings> for Settings {
 }
 
 impl Settings {
-    pub fn task_mut(&mut self, site: Site) -> &mut Task {
+    pub fn task_mut(&mut self, job: Job) -> &mut Task {
         self.tasks
             .iter_mut()
-            .find(|task| task.site == site)
-            .expect("每個活動都有排程")
+            .find(|task| task.job == job)
+            .expect("每個任務都有排程")
     }
 }
 
@@ -178,14 +233,14 @@ static NEVER_RUN: TaskHistory = TaskHistory {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(from = "RawHistory")]
 pub(crate) struct History {
-    pub tasks: BTreeMap<Site, TaskHistory>,
+    pub tasks: BTreeMap<Job, TaskHistory>,
 }
 
 /// 讀檔用的格式，相容 0.3.0 以前所有活動共用一筆紀錄的狀態檔。
 #[derive(Deserialize)]
 struct RawHistory {
     #[serde(default)]
-    tasks: Option<BTreeMap<Site, TaskHistory>>,
+    tasks: Option<BTreeMap<Job, TaskHistory>>,
     #[serde(default)]
     last: Option<Attempt>,
     #[serde(default)]
@@ -203,9 +258,10 @@ impl From<RawHistory> for History {
                 binding_day: raw.binding_day,
                 summary: Vec::new(),
             };
-            Site::ALL
+            Job::ALL
                 .iter()
-                .map(|&site| (site, shared.clone()))
+                .filter(|job| job.site().is_some())
+                .map(|&job| (job, shared.clone()))
                 .collect()
         });
         Self { tasks }
@@ -213,8 +269,8 @@ impl From<RawHistory> for History {
 }
 
 impl History {
-    pub fn task(&self, site: Site) -> &TaskHistory {
-        self.tasks.get(&site).unwrap_or(&NEVER_RUN)
+    pub fn task(&self, job: Job) -> &TaskHistory {
+        self.tasks.get(&job).unwrap_or(&NEVER_RUN)
     }
 }
 
@@ -324,22 +380,35 @@ mod tests {
         assert!(old.autostart && old.auto_update);
         assert_eq!(old.tickets, MAX_TICKETS, "舊設定預設投入 5 張");
         assert_eq!((old.theme, old.accent), (ThemeMode::System, Accent::Jade));
-        assert_eq!(old.tasks.len(), Site::ALL.len());
+        assert_eq!(old.tasks.len(), Job::ALL.len());
         assert!(
             old.tasks
                 .iter()
-                .all(|t| t.enabled && t.time.format("%H:%M").to_string() == "08:30")
+                .all(|t| t.enabled == (t.job != Job::Discord)
+                    && t.time.format("%H:%M").to_string() == "08:30")
         );
 
         let mut settings = old;
-        settings.task_mut(Site::Official).enabled = false;
+        settings.task_mut(Job::Official).enabled = false;
         let text = serde_json::to_string(&settings).expect("序列化");
+        assert!(
+            text.contains(r#""site":"official""#),
+            "沿用 0.3.1 的欄位名稱"
+        );
         let again: Settings = serde_json::from_str(&text).expect("新版設定檔");
         assert!(
             again
                 .tasks
                 .iter()
-                .any(|t| t.site == Site::Official && !t.enabled)
+                .any(|t| t.job == Job::Official && !t.enabled)
+        );
+        let v031: Settings =
+            serde_json::from_str(r#"{"tasks":[{"site":"vip","time":"09:30","enabled":true}]}"#)
+                .expect("0.3.1 設定檔");
+        assert!(
+            v031.tasks
+                .iter()
+                .any(|t| t.job == Job::Discord && !t.enabled)
         );
         let clamped: Settings = serde_json::from_str(r#"{"tickets":9}"#).expect("張數超出範圍");
         assert_eq!(clamped.tickets, MAX_TICKETS);
@@ -348,9 +417,9 @@ mod tests {
         let history: History =
             serde_json::from_str(&format!(r#"{{"success_day":"{day}"}}"#)).expect("舊版狀態檔");
         assert!(
-            Site::ALL
-                .iter()
-                .all(|&s| history.task(s).success_day == Some(day))
+            Job::ALL.iter().all(|&job| {
+                (history.task(job).success_day == Some(day)) == (job != Job::Discord)
+            })
         );
     }
 }

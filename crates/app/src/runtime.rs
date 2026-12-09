@@ -1,7 +1,7 @@
-//! 視窗與匣選單共用同一個背景工作者：綁定、各活動的每日流程與自動更新依序執行，不會同時進行。
+//! 視窗與匣選單共用同一個背景工作者：綁定、各任務的每日流程與自動更新依序執行，不會同時進行。
 use crate::{
     binding,
-    schedule::{self, Attempt, History, ResultKind, Settings, Task},
+    schedule::{self, Attempt, History, Job, ResultKind, Settings, Task},
     storage::{self, Paths},
     summary::{self, Summary, Tone},
     theme::{Accent, ThemeMode},
@@ -10,10 +10,12 @@ use crate::{
 use anyhow::Result;
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use nsh_benefits_core::{
-    Client, Clock, Site, Store, SystemClock, WindowState,
+    Client, Clock, Error, Site, Store, SystemClock, WindowState,
     benefits::Selection,
     daily::{self, Outcome},
-    default_store_path, expires_at,
+    default_store_path,
+    discord::{self, CheckIn},
+    expires_at,
     lottery::MAX_TICKETS,
     taipei,
 };
@@ -33,20 +35,22 @@ const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
-    /// 立即執行所有啟用的活動。
+    /// 立即執行所有啟用的任務。
     Run,
-    /// 立即執行單一活動。
-    RunSite(Site),
+    /// 立即執行單一任務。
+    RunJob(Job),
     Bind,
+    /// 開啟專用瀏覽器讓使用者登入 Discord。
+    DiscordLogin,
     Pause,
     Autostart,
     AutoUpdate,
-    /// 切換單一活動的排程開關。
-    Toggle(Site),
-    HourUp(Site),
-    HourDown(Site),
-    MinuteUp(Site),
-    MinuteDown(Site),
+    /// 切換單一任務的排程開關。
+    Toggle(Job),
+    HourUp(Job),
+    HourDown(Job),
+    MinuteUp(Job),
+    MinuteDown(Job),
     /// 每日抽獎投入張數 +1／−1（1～5，不循環）。
     TicketsUp,
     TicketsDown,
@@ -87,9 +91,10 @@ pub(crate) struct Model {
     pub update: UpdateState,
     /// 更新完成、新版本已啟動，介面應結束。
     pub exit: bool,
-    /// 等待手動執行的活動。
-    queued: Vec<Site>,
+    /// 等待手動執行的任務。
+    queued: Vec<Job>,
     bind: bool,
+    discord_login: bool,
     stop: bool,
     blocked: bool,
     check_update: bool,
@@ -176,6 +181,7 @@ impl Runtime {
             busy: false,
             queued: Vec::new(),
             bind: false,
+            discord_login: false,
             stop: false,
             blocked: false,
             revision: 0,
@@ -199,27 +205,32 @@ impl Runtime {
     pub fn act(&self, action: Action) {
         let mut m = self.model();
         let result = match action {
-            Action::Run | Action::RunSite(_) | Action::Bind if m.blocked => {
+            Action::Run | Action::RunJob(_) | Action::Bind | Action::DiscordLogin if m.blocked => {
                 Err(anyhow::anyhow!("請先修復狀態檔，再重新啟動"))
             }
-            Action::Run | Action::RunSite(_) if m.busy => Ok(()),
+            Action::Run | Action::RunJob(_) if m.busy => Ok(()),
             Action::Run => {
-                m.queue_enabled();
+                m.queue_enabled(|_| true);
                 if m.queued.is_empty() {
                     Err(anyhow::anyhow!("沒有啟用的任務，請到設定頁開啟"))
                 } else {
                     Ok(())
                 }
             }
-            Action::RunSite(site) => {
-                if !m.queued.contains(&site) {
-                    m.queued.push(site);
+            Action::RunJob(job) => {
+                if !m.queued.contains(&job) {
+                    m.queued.push(job);
                 }
                 Ok(())
             }
             Action::Bind if m.busy || m.bind => Ok(()),
             Action::Bind => {
                 m.bind = true;
+                Ok(())
+            }
+            Action::DiscordLogin if m.busy || m.discord_login => Ok(()),
+            Action::DiscordLogin => {
+                m.discord_login = true;
                 Ok(())
             }
             Action::CheckUpdate => {
@@ -239,8 +250,8 @@ impl Runtime {
     }
     fn change(&self, m: &mut Model, action: Action) -> Result<()> {
         let mut s = m.settings.clone();
-        let shift = |s: &mut Settings, site: Site, minutes: i64| {
-            let task = s.task_mut(site);
+        let shift = |s: &mut Settings, job: Job, minutes: i64| {
+            let task = s.task_mut(job);
             task.time = task
                 .time
                 .overflowing_add_signed(TimeDelta::minutes(minutes))
@@ -253,14 +264,14 @@ impl Runtime {
                 s.autostart = !s.autostart;
                 storage::autostart(s.autostart)?;
             }
-            Action::Toggle(site) => {
-                let task = s.task_mut(site);
+            Action::Toggle(job) => {
+                let task = s.task_mut(job);
                 task.enabled = !task.enabled;
             }
-            Action::HourUp(site) => shift(&mut s, site, 60),
-            Action::HourDown(site) => shift(&mut s, site, -60),
-            Action::MinuteUp(site) => shift(&mut s, site, 5),
-            Action::MinuteDown(site) => shift(&mut s, site, -5),
+            Action::HourUp(job) => shift(&mut s, job, 60),
+            Action::HourDown(job) => shift(&mut s, job, -60),
+            Action::MinuteUp(job) => shift(&mut s, job, 5),
+            Action::MinuteDown(job) => shift(&mut s, job, -5),
             Action::TicketsUp => s.tickets = (s.tickets + 1).min(MAX_TICKETS),
             Action::TicketsDown => s.tickets = s.tickets.saturating_sub(1).max(1),
             Action::Theme(theme) => s.theme = theme,
@@ -299,23 +310,32 @@ impl Runtime {
                 m = self.model();
                 continue;
             }
-            let mut sites = std::mem::take(&mut m.queued);
+            if m.discord_login {
+                m.busy = true;
+                m.discord_login = false;
+                m.revision += 1;
+                drop(m);
+                self.discord_login();
+                m = self.model();
+                continue;
+            }
+            let mut jobs = std::mem::take(&mut m.queued);
             if !m.blocked {
-                for site in m.due(now, catch_up) {
-                    if !sites.contains(&site) {
-                        sites.push(site);
+                for job in m.due(now, catch_up) {
+                    if !jobs.contains(&job) {
+                        jobs.push(job);
                     }
                 }
             } else {
-                sites.clear();
+                jobs.clear();
             }
-            if !sites.is_empty() {
+            if !jobs.is_empty() {
                 m.busy = true;
                 m.revision += 1;
                 drop(m);
                 let client = Client::live();
-                for site in sites {
-                    self.execute(&client, site);
+                for job in jobs {
+                    self.execute(&client, job);
                 }
                 m = self.model();
                 m.busy = false;
@@ -445,49 +465,106 @@ impl Runtime {
         if result.is_ok() {
             m.notice.clear();
             // 重新綁定後今天可以再跑，不受先前「需要重新綁定」的停止重試影響。
-            for task in m.history.tasks.values_mut() {
-                task.binding_day = None;
+            for (job, task) in &mut m.history.tasks {
+                if job.site().is_some() {
+                    task.binding_day = None;
+                }
             }
             if let Err(e) = storage::save(&self.paths.state, &m.history) {
                 m.notice = format!("儲存狀態失敗：{e:#}");
             }
-            m.queue_enabled();
+            m.queue_enabled(|job| job.site().is_some());
         } else {
             m.notice = message;
         }
         m.revision += 1;
     }
-    fn execute(&self, client: &Client, site: Site) {
-        let name = short_name(site);
-        self.line(&format!("{name}：開始執行"));
-        let tickets = self.model().settings.tickets;
-        let run = daily::run_once(
-            client,
-            &self.store,
-            Selection::Only(site),
-            tickets,
+    /// 在背景開啟專用瀏覽器等待使用者登入 Discord；成功後若已啟用則立即簽到一次。
+    fn discord_login(&self) {
+        self.line("Discord：開啟專用瀏覽器，請登入");
+        let result = discord::login_with_new_browser(
+            &self.paths.profile,
+            Duration::from_secs(600),
             &mut |s| self.line(s),
         );
-        let (kind, message) = match run.outcome {
-            Outcome::Done => (ResultKind::Done, "今日已完成".into()),
-            Outcome::Failed(e) => (ResultKind::Failed, format!("失敗：{e}")),
-            Outcome::NeedsBinding(e) => (ResultKind::NeedsBinding, format!("需要重新綁定：{e}")),
+        let message = match &result {
+            Ok(()) => "Discord：登入完成".to_owned(),
+            Err(e) => format!("Discord：登入失敗：{e}"),
+        };
+        self.line(&message);
+        let mut m = self.model();
+        m.busy = false;
+        if result.is_ok() {
+            m.notice.clear();
+            if let Some(task) = m.history.tasks.get_mut(&Job::Discord) {
+                task.binding_day = None;
+            }
+            if let Err(e) = storage::save(&self.paths.state, &m.history) {
+                m.notice = format!("儲存狀態失敗：{e:#}");
+            }
+            m.queue_enabled(|job| job == Job::Discord);
+        } else {
+            m.notice = message;
+        }
+        m.revision += 1;
+    }
+    /// 執行一次 Discord 簽到，換成與官網活動相同的結果格式。
+    fn discord(&self) -> (ResultKind, String, Option<Vec<Summary>>) {
+        let done = |detail: &str| {
+            let row = Summary {
+                title: Job::Discord.name().to_owned(),
+                detail: detail.to_owned(),
+                tone: Tone::Good,
+            };
+            (ResultKind::Done, detail.to_owned(), Some(vec![row]))
+        };
+        match discord::check_in_with_new_browser(&self.paths.profile, &mut |s| self.line(s)) {
+            Ok(CheckIn::Success) => done("簽到成功"),
+            Ok(CheckIn::AlreadyDone) => done("今日已簽到"),
+            Err(Error::NeedsBinding(e)) => (ResultKind::NeedsBinding, e, None),
+            Err(e) => (ResultKind::Failed, format!("失敗：{e}"), None),
+        }
+    }
+    fn execute(&self, client: &Client, job: Job) {
+        let name = job.name();
+        self.line(&format!("{name}：開始執行"));
+        let started = client.now();
+        let (kind, message, rows) = match job.site() {
+            Some(site) => {
+                let tickets = self.model().settings.tickets;
+                let run = daily::run_once(
+                    client,
+                    &self.store,
+                    Selection::Only(site),
+                    tickets,
+                    &mut |s| self.line(s),
+                );
+                let rows = run.report.as_ref().map(summary::from_report);
+                match run.outcome {
+                    Outcome::Done => (ResultKind::Done, "今日已完成".into(), rows),
+                    Outcome::Failed(e) => (ResultKind::Failed, format!("失敗：{e}"), rows),
+                    Outcome::NeedsBinding(e) => {
+                        (ResultKind::NeedsBinding, format!("需要重新綁定：{e}"), rows)
+                    }
+                }
+            }
+            None => self.discord(),
         };
         self.line(&format!("{name}：{message}"));
         let account = account(&self.store);
         let mut m = self.model();
-        let day = run.started_at.date_naive();
-        let task = m.history.tasks.entry(site).or_default();
+        let day = started.with_timezone(&taipei()).date_naive();
+        let task = m.history.tasks.entry(job).or_default();
         match kind {
             ResultKind::Done => task.success_day = Some(day),
             ResultKind::NeedsBinding => task.binding_day = Some(day),
             ResultKind::Failed => {}
         }
-        if let Some(report) = &run.report {
-            task.summary = summary::from_report(report);
+        if let Some(rows) = rows {
+            task.summary = rows;
         }
         task.last = Some(Attempt {
-            started: run.started_at,
+            started,
             ended: client.now(),
             kind,
             message,
@@ -502,25 +579,26 @@ impl Runtime {
 }
 
 impl Model {
-    /// 把所有啟用且開放中的活動排入手動執行。
-    fn queue_enabled(&mut self) {
+    /// 把符合條件、已啟用且開放中的任務排入手動執行。
+    fn queue_enabled(&mut self, wanted: impl Fn(Job) -> bool) {
         let now = SystemClock.now();
         for task in &self.settings.tasks {
             if task.enabled
-                && task.site.window_state(now) == WindowState::Active
-                && !self.queued.contains(&task.site)
+                && wanted(task.job)
+                && task.job.window_state(now) == WindowState::Active
+                && !self.queued.contains(&task.job)
             {
-                self.queued.push(task.site);
+                self.queued.push(task.job);
             }
         }
     }
-    /// 排程時間已到的活動。
-    fn due(&self, now: DateTime<FixedOffset>, catch_up: bool) -> Vec<Site> {
+    /// 排程時間已到的任務。
+    fn due(&self, now: DateTime<FixedOffset>, catch_up: bool) -> Vec<Job> {
         self.settings
             .tasks
             .iter()
             .filter(|task| self.next(task, now, catch_up).is_some_and(|t| t <= now))
-            .map(|task| task.site)
+            .map(|task| task.job)
             .collect()
     }
     fn next(
@@ -529,16 +607,16 @@ impl Model {
         now: DateTime<FixedOffset>,
         catch_up: bool,
     ) -> Option<DateTime<FixedOffset>> {
-        if task.site.window_state(now) != WindowState::Active {
+        if task.job.window_state(now) != WindowState::Active {
             return None;
         }
-        let history = self.history.task(task.site);
+        let history = self.history.task(task.job);
         schedule::next(now, task, self.settings.paused, history, catch_up)
     }
     fn running(&self) -> bool {
-        self.busy || self.bind || !self.queued.is_empty()
+        self.busy || self.bind || self.discord_login || !self.queued.is_empty()
     }
-    /// 所有活動中最早的下次執行時間。
+    /// 所有任務中最早的下次執行時間。
     pub fn next_label(&self) -> String {
         if self.blocked {
             return "狀態檔錯誤，排程已停止".into();
@@ -560,13 +638,13 @@ impl Model {
         self.history
             .tasks
             .iter()
-            .filter_map(|(site, task)| task.last.as_ref().map(|a| (*site, a)))
+            .filter_map(|(job, task)| task.last.as_ref().map(|a| (*job, a)))
             .max_by_key(|(_, a)| a.started)
-            .map(|(site, a)| {
+            .map(|(job, a)| {
                 format!(
                     "{}　{}：{}",
                     a.started.format("%m-%d %H:%M"),
-                    short_name(site),
+                    job.name(),
                     a.message
                 )
             })
@@ -575,24 +653,26 @@ impl Model {
     fn today() -> chrono::NaiveDate {
         SystemClock.now().with_timezone(&taipei()).date_naive()
     }
-    /// 單一活動今天的狀態。
+    /// 單一任務今天的狀態。
     pub fn task_state(&self, task: &Task) -> (String, Tone) {
         let now = SystemClock.now();
-        match task.site.window_state(now) {
+        match task.job.window_state(now) {
             WindowState::NotStarted => return ("尚未開始".into(), Tone::Neutral),
             WindowState::Expired => return ("活動已結束".into(), Tone::Neutral),
             WindowState::Active => {}
         }
         let today = Self::today();
-        let history = self.history.task(task.site);
+        let history = self.history.task(task.job);
         let failed_today = history.last.as_ref().is_some_and(|last| {
             last.kind == ResultKind::Failed
                 && last.started.with_timezone(&taipei()).date_naive() == today
         });
-        if self.queued.contains(&task.site) {
+        if self.queued.contains(&task.job) {
             ("等待執行".into(), Tone::Neutral)
         } else if history.success_day == Some(today) {
             ("今日已完成".into(), Tone::Good)
+        } else if history.binding_day == Some(today) && task.job == Job::Discord {
+            ("需要登入 Discord".into(), Tone::Warn)
         } else if history.binding_day == Some(today) {
             ("需要重新綁定".into(), Tone::Warn)
         } else if failed_today {
@@ -605,9 +685,9 @@ impl Model {
             (format!("等待 {}", task.time.format("%H:%M")), Tone::Neutral)
         }
     }
-    /// 單一活動今天完成時的領取摘要；今天還沒完成時為空。
-    pub fn task_summary(&self, site: Site) -> &[Summary] {
-        let history = self.history.task(site);
+    /// 單一任務今天完成時的結果摘要；今天還沒完成時為空。
+    pub fn task_summary(&self, job: Job) -> &[Summary] {
+        let history = self.history.task(job);
         if history.success_day == Some(Self::today()) {
             &history.summary
         } else {
@@ -630,7 +710,7 @@ impl Model {
             .settings
             .tasks
             .iter()
-            .filter(|t| t.enabled && t.site.window_state(now) == WindowState::Active)
+            .filter(|t| t.enabled && t.job.window_state(now) == WindowState::Active)
             .map(|t| self.task_state(t))
             .collect();
         let done = states
@@ -684,14 +764,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("測試目錄");
         let runtime = isolated(dir.path());
         let client = Client::new(Arc::new(Offline), Arc::new(SystemClock));
-        runtime.execute(&client, Site::Vip);
+        runtime.execute(&client, Job::Vip);
         let history: History = storage::read(&runtime.paths.state).expect("狀態應可重新載入");
-        let task = history.task(Site::Vip);
+        let task = history.task(Job::Vip);
         let last = task.last.as_ref().expect("應有執行紀錄");
         assert!(last.kind == ResultKind::NeedsBinding);
         assert_eq!(task.binding_day, Some(last.started.date_naive()));
         assert!(
-            history.task(Site::Official).last.is_none(),
+            history.task(Job::Official).last.is_none(),
             "其他活動不受影響"
         );
         assert!(
@@ -706,11 +786,12 @@ mod tests {
     fn each_site_keeps_its_own_time_and_switch() {
         let dir = tempfile::tempdir().expect("測試目錄");
         let runtime = isolated(dir.path());
-        runtime.act(Action::HourDown(Site::Vip));
-        runtime.act(Action::MinuteDown(Site::Vip));
-        runtime.act(Action::MinuteDown(Site::Vip));
-        runtime.act(Action::MinuteUp(Site::Official));
-        runtime.act(Action::Toggle(Site::Anniversary2026));
+        runtime.act(Action::HourDown(Job::Vip));
+        runtime.act(Action::MinuteDown(Job::Vip));
+        runtime.act(Action::MinuteDown(Job::Vip));
+        runtime.act(Action::MinuteUp(Job::Official));
+        runtime.act(Action::Toggle(Job::Anniversary2026));
+        runtime.act(Action::Toggle(Job::Discord));
         runtime.act(Action::Theme(ThemeMode::Dark));
         runtime.act(Action::Accent(Accent::Crimson));
         let saved: Settings = storage::read(&runtime.paths.config).expect("設定應已保存");
@@ -724,7 +805,8 @@ mod tests {
             [
                 ("23:00".to_owned(), true),
                 ("00:15".to_owned(), true),
-                ("00:10".to_owned(), false)
+                ("00:10".to_owned(), false),
+                ("00:10".to_owned(), true)
             ]
         );
         assert_eq!(

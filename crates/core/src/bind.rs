@@ -28,15 +28,7 @@ pub fn bind_with_new_browser(
     wait: Duration,
     out: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let (kind, executable) = [BrowserKind::Edge, BrowserKind::Chrome]
-        .into_iter()
-        .find_map(|kind| browser::find_browser(kind).map(|path| (kind, path)))
-        .ok_or_else(|| {
-            Error::Browser("找不到 Edge 或 Chrome，請先安裝其中一個瀏覽器".to_owned())
-        })?;
-    std::fs::create_dir_all(profile_dir)?;
-    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
-    let mut launched = browser::launch(kind, &executable, profile_dir, port, "about:blank")?;
+    let mut launched = launch_dedicated(profile_dir, "about:blank")?;
     out(&format!(
         "請在剛開啟的瀏覽器中手動登入、完成驗證並綁定角色（最多等待 {} 分鐘）",
         wait.as_secs().div_ceil(60)
@@ -68,8 +60,21 @@ pub fn bind_with_new_browser(
     Ok(())
 }
 
+/// 以專用資料目錄啟動 Edge（沒有時用 Chrome），開在 `url`。
+pub(crate) fn launch_dedicated(profile_dir: &Path, url: &str) -> Result<browser::Launched> {
+    let (kind, executable) = [BrowserKind::Edge, BrowserKind::Chrome]
+        .into_iter()
+        .find_map(|kind| browser::find_browser(kind).map(|path| (kind, path)))
+        .ok_or_else(|| {
+            Error::Browser("找不到 Edge 或 Chrome，請先安裝其中一個瀏覽器".to_owned())
+        })?;
+    std::fs::create_dir_all(profile_dir)?;
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    browser::launch(kind, &executable, profile_dir, port, url)
+}
+
 /// 等候我們啟動的瀏覽器結束，最多 5 秒，否則強制結束。
-fn close(child: &mut Child) {
+pub(crate) fn close(child: &mut Child) {
     for _ in 0..50 {
         if child.try_wait().ok().flatten().is_some() {
             return;

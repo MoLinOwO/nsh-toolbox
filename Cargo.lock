@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-benefits"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "clap",
@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-benefits-app"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3594,7 +3594,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-benefits-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
