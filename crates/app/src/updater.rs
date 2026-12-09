@@ -12,8 +12,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempPath};
 
-const LATEST_RELEASE: &str =
-    "https://api.github.com/repos/MoLinOwO/nsh-tw-web-benefits/releases/latest";
+const LATEST_RELEASE: &str = "https://api.github.com/repos/MoLinOwO/nsh-toolbox/releases/latest";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const UPDATE_LOCK: &str = ".nsh-benefits-update.lock";

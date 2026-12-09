@@ -3,7 +3,7 @@ name = "nsh-benefits"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "逆水寒台服官網福利指令列工具"
+description = "逆水寒丨工具箱指令列工具：台服官網福利"
 
 [lints]
 workspace = true

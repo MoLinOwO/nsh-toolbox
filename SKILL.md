@@ -3,9 +3,9 @@ name: swordofjustice-session
 description: 管理逆水寒台服官網會員中心、週三小確幸簽到與二週年活動福利：登入綁定與恢復、免費簽到領獎，以及每日投入 1～5 張已有抽獎券（預設 5 張）。當使用者要求查詢或領取自己帳號的官網福利、參加活動抽獎、設定每日排程、恢復登入或重新綁定時使用。
 ---
 
-# 逆水寒台服官網福利
+# 逆水寒丨工具箱（台服官網福利）
 
-用 Rust 指令列工具 `nsh-benefits` 處理使用者自己帳號的台服官網福利。執行檔優先使用本 skill 目錄下的 `bin/nsh-benefits`（Windows 為 `bin/nsh-benefits.exe`），其次是 PATH 上的 `nsh-benefits`；都沒有時，從 [GitHub Releases](https://github.com/MoLinOwO/nsh-tw-web-benefits/releases) 下載，或在 repo 根目錄執行 `cargo build --release -p nsh-benefits`。玩家用的桌面程式與完整說明見 [README.md](README.md)。
+用逆水寒丨工具箱（[nsh-toolbox](https://github.com/MoLinOwO/nsh-toolbox)）的 Rust 指令列工具 `nsh-benefits` 處理使用者自己帳號的台服官網福利。執行檔優先使用本 skill 目錄下的 `bin/nsh-benefits`（Windows 為 `bin/nsh-benefits.exe`），其次是 PATH 上的 `nsh-benefits`；都沒有時，從 [GitHub Releases](https://github.com/MoLinOwO/nsh-toolbox/releases) 下載，或在 repo 根目錄執行 `cargo build --release -p nsh-benefits`。玩家用的桌面程式與完整說明見 [README.md](README.md)。
 
 ## 適用範圍
 

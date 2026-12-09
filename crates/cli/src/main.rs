@@ -1,4 +1,4 @@
-//! 逆水寒台服官網福利指令列工具：登入 session 擷取與重用、簽到、領獎與每日抽獎。
+//! 逆水寒丨工具箱指令列工具：台服官網登入 session 擷取與重用、簽到、領獎與每日抽獎。
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,7 +18,7 @@ use nsh_benefits_core::{
 #[command(
     name = "nsh-benefits",
     version,
-    about = "逆水寒台服官網福利：登入 session 擷取、簽到、領獎與每日抽獎"
+    about = "逆水寒丨工具箱：台服官網登入 session 擷取、簽到、領獎與每日抽獎"
 )]
 struct Cli {
     /// session 檔位置（預設依系統放在使用者資料目錄）。

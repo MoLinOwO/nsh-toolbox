@@ -1,6 +1,6 @@
-# 逆水寒台服官網福利工具
+# 逆水寒丨工具箱
 
-`nsh-tw-web-benefits` 每天自動完成《逆水寒》台服官網的免費福利：週三小確幸簽到、會員中心禮包與登入獎勵，以及二週年活動的任務獎勵和每日抽獎（每天投入已有的抽獎券，張數 1～5 可設定，預設 5 張）。
+逆水寒丨工具箱（`nsh-toolbox`）每天自動完成《逆水寒》台服官網的免費福利：週三小確幸簽到、會員中心禮包與登入獎勵，以及二週年活動的任務獎勵和每日抽獎（每天投入已有的抽獎券，張數 1～5 可設定，預設 5 張）。桌面程式還能替你在官方 Discord 簽到，並顯示每週三公布的遊戲兌換碼。
 
 工具以 Rust 撰寫，分成兩個程式：
 
@@ -22,7 +22,7 @@
 
 ## 下載
 
-到 [GitHub Releases](https://github.com/MoLinOwO/nsh-tw-web-benefits/releases) 下載：
+到 [GitHub Releases](https://github.com/MoLinOwO/nsh-toolbox/releases) 下載：
 
 | 平台 | 檔案 | 內容 |
 |---|---|---|

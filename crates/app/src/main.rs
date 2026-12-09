@@ -1,4 +1,4 @@
-//! 台服逆水寒每日福利桌面程式。
+//! 逆水寒丨工具箱桌面程式：台服每日福利、Discord 簽到與每週兌換碼。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod binding;

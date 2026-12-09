@@ -20,7 +20,7 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 
-const TITLE: &str = "逆水寒每日福利";
+const TITLE: &str = "逆水寒丨工具箱";
 #[cfg(windows)]
 const FONT: &str = "Microsoft JhengHei UI";
 #[cfg(not(windows))]
@@ -383,7 +383,7 @@ impl Dashboard {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(TITLE),
                             )
-                            .child(div().text_xs().text_color(p.muted).child("台服官網福利")),
+                            .child(div().text_xs().text_color(p.muted).child("台服每日福利")),
                     ),
             )
             .children(nav)

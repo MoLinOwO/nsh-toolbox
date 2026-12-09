@@ -3,7 +3,7 @@ name = "nsh-benefits-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "逆水寒台服官網福利：登入 session、簽到、領獎與每日抽獎核心"
+description = "逆水寒丨工具箱核心：台服官網登入 session、簽到、領獎、每日抽獎與 Discord 簽到"
 
 [lints]
 workspace = true

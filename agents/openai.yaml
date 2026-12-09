@@ -1,4 +1,4 @@
 interface:
-  display_name: "逆水寒台服官網福利"
-  short_description: "逆水寒台服官網福利：登入綁定、每日簽到領獎與活動抽獎"
+  display_name: "逆水寒丨工具箱"
+  short_description: "逆水寒丨工具箱：台服官網登入綁定、每日簽到領獎與活動抽獎"
   default_prompt: "Use $swordofjustice-session to check my Taiwan website benefits and claim eligible free rewards when authorized."
