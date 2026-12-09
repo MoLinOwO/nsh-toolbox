@@ -82,7 +82,7 @@ class LotteryPlanningTests(OfflineTest):
 
     def test_missing_or_unknown_fields_and_inconsistent_records_fail_closed(self):
         required = ("bet_id", "ticket_count", "score", "button_status", "can_bet",
-                    "phone_bound", "max_tickets", "display_date", "bet_deadline", "server_time", "bet_day")
+                    "phone_bound", "max_tickets", "display_date", "bet_deadline", "server_time")
         bad = []
         for field in required:
             data = status()
@@ -112,13 +112,15 @@ class LotteryPlanningTests(OfflineTest):
             with self.subTest(changes=changes), self.assertRaises(RuntimeError):
                 S.lottery_plan(status(**changes))
 
-    def test_bet_day_is_only_required_for_an_eligible_round(self):
-        for changes in ({"score": 4}, {"phone_bound": False}, {"can_bet": False},
-                        {"bet_id": 42, "ticket_count": 1, "can_bet": False, "button_status": 3}):
-            data = status(**changes)
-            del data["bet_day"]
-            with self.subTest(changes=changes):
-                self.assertNotEqual(S.lottery_plan(data)["state"], "available")
+    def test_missing_bet_day_sends_empty_string_like_official_page(self):
+        # 官方前端送出 betDay ?? ""；00:10 登入後的狀態若沒有 bet_day 也必須能投入。
+        for value in (None, ""):
+            data = status(bet_day=value)
+            if value is None:
+                del data["bet_day"]
+            with self.subTest(bet_day=value):
+                plan = S.lottery_plan(data)
+                self.assertEqual((plan["state"], plan["bet_day"]), ("available", ""))
 
     def test_daily_cutoff_uses_both_local_and_server_time(self):
         self.clock.return_value = epoch("2026-11-28T15:59:59+08:00")
@@ -170,18 +172,21 @@ class LotteryExecutionTests(OfflineTest):
         request.assert_called_once_with(SITE, SESSION, "GET", STATUS)
 
     def test_success_rechecks_then_submits_five_and_verifies(self):
-        for bet_day in ("20261128", "2026-11-28"):
+        for bet_day in ("20261128", "2026-11-28", None):
             for button in (3, 4, 5):
                 with self.subTest(bet_day=bet_day, button=button):
                     after = participated()
                     after["button_status"] = button
+                    fresh = status(bet_day=bet_day)
+                    if bet_day is None:
+                        del fresh["bet_day"]
                     with patch.object(S, "activity_request", side_effect=[
-                            status(), status(bet_day=bet_day), {}, after]) as request:
+                            status(), fresh, {}, after]) as request:
                         result = S.execute_daily_lottery(SESSION, claim=True)
                     self.assertEqual(result["state"], "submitted")
                     self.assertEqual([c.args[2:] for c in request.call_args_list], [
                         ("GET", STATUS), ("GET", STATUS),
-                        ("POST", BET, {"bet_day": bet_day, "ticket_count": 5}), ("GET", STATUS),
+                        ("POST", BET, {"bet_day": bet_day or "", "ticket_count": 5}), ("GET", STATUS),
                     ])
 
     def test_ineligible_and_already_participated_never_post(self):

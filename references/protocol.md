@@ -141,13 +141,11 @@ VIP 前端常數：禮包 status=1 未解鎖、2 可領、3 已領、4 可補領
 | GET /activity-status?location=hmt | phase、booked、role_bound |
 | GET /user-info?lang=zh_hant | is_bound、role_name、server_name、user_type；不依賴此處提供角色 ID |
 | GET /ccc-task/list | task_groups；各組 tab_id、locked、ended、tasks |
-| GET /news/info?lang=zh_hant | daily：title、content、image_url、link_url；先讀取並輸出當日爆料 |
-| POST /ccc-task/complete | 僅 JSON task_id=1001（view_today_leak）；讀取爆料後才回報完成 |
 | POST /ccc-task/receive | JSON task_id；只領 task_status=2 的已完成任務 |
 | GET /personal-milestone-list | completion_count、milestones；每項 milestone_id、claim_status、locked、ended |
 | POST /personal-milestone-claim | JSON milestone_id；只領 claim_status=2 且已解鎖的項目 |
 | GET /ccc-lottery/get/status | 當日投入、可用券餘額、手機綁定、投入資格及截止時間 |
-| POST /ccc-lottery/bet/submit | JSON bet_day 使用伺服器原值，ticket_count 固定為 5 |
+| POST /ccc-lottery/bet/submit | JSON bet_day 使用狀態回傳值（沒有則空字串），ticket_count 固定為 5 |
 
 主程式的請求攔截器把前端 camelCase 轉為 snake_case，所以原始 HTTP payload 使用 task_id / milestone_id，不能照抄前端的 taskId / milestoneId。
 
@@ -155,15 +153,17 @@ VIP 前端常數：禮包 status=1 未解鎖、2 可領、3 已領、4 可補領
 
 遵循前端階段限制：tab=1 在 phase=2/3/6 可領；tab=2/3 在 phase=3/4 可領；個人里程碑在 phase=3/4 可領。2027-01-02 起只保留伺服器容許的既有獎勵，不完成新任務；2027-01-16 起由本地截止檢查在 HTTP/CDP 之前阻擋該活動。每次 POST 前都重新檢查期限。
 
-每日爆料 task_id=1001、task_key=view_today_leak、task_type=daily、tab_id=1，依官方設定表核對。只在 --claim、phase=2/6、組與項目未鎖定且未結束、status=1 時讀取新聞，寫入前再次查任務；完成後須確認 status=2/3 才進入既有領獎流程。status=2 直接領取，status=3 跳過。沒有當日新聞不回報完成。預熱任務本地完成截止為 2026-11-27 10:00+08:00（exclusive）；讀取後、完成前重新檢查截止與台北日期，領取每日獎勵前也檢查未跨日。每日獎勵不跨日保留。POST 失敗或未確認完成即停止，沒有重試或自動改用瀏覽器。
+預熱期每日爆料（task_id=1001，GET /news/info 後 POST /ccc-task/complete）已於 2026-11-27 10:00+08:00 結束，2026-12-10 起移除自動完成；1001 若仍有可領狀態，與其他任務一樣只走 receive。
 
-未實作 appointment/submit、team/create、team/enter、team/claim、其他任務的 complete 或手機綁定。team/claim 的前端會要求首次領取者確認不能退出／解散隊伍，與一般免費任務領獎不同。
+未實作 appointment/submit、team/create、team/enter、team/claim、任務的 complete 或手機綁定。team/claim 的前端會要求首次領取者確認不能退出／解散隊伍，與一般免費任務領獎不同。
 
-已用既有角色憑證簽發新活動 session 並通過共用 account info 的身份核對，唯讀驗證 raw snake_case 任務與 daily 新聞回應，確認已領時不寫入。當日 phase=6、預熱任務均 task_status=3，其他組與里程碑鎖定；沒有新的實機 POST 領獎成功紀錄，完成與領取流程以離線回歸測試驗證。
+已用既有角色憑證簽發新活動 session 並通過共用 account info 的身份核對，唯讀驗證 raw snake_case 任務回應，確認已領時不寫入。沒有新的實機 POST 領獎成功紀錄，領取流程以離線回歸測試驗證。
 
 2026-11-28 依目前[主程式](https://www.swordofjustice.com/pc/zt/20261022115521/assets/main-DTCitlhL.js)及[互動模組](https://www.swordofjustice.com/pc/zt/20261022115521/assets/tab-gH5u3Ghs.js)加入每日抽獎。前端提交 betDay / ticketCount，經既有攔截器轉為原始 HTTP 的 bet_day / ticket_count。
 
-抽獎狀態欄位：bet_id 為當日投入紀錄 ID；ticket_count 為當日已投入張數；score 為可用券餘額。button_status 為 1 未登入、2 可投入、3 已投入、4 截止、5 已結算，另檢查 can_bet、phone_bound、max_tickets=5。display_date、server_time、bet_deadline 須為同一個台北日期；解析官方奈秒時間時截到微秒以相容 Python 3.10。投入時還必須取得有效且同日的 bet_day，保留原格式（YYYYMMDD 或 YYYY-MM-DD），缺少時停止，不以本機日期猜填。
+抽獎狀態欄位：bet_id 為當日投入紀錄 ID；ticket_count 為當日已投入張數；score 為可用券餘額。button_status 為 1 未登入、2 可投入、3 已投入、4 截止、5 已結算，另檢查 can_bet、phone_bound、max_tickets=5。display_date、server_time、bet_deadline 須為同一個台北日期；解析官方奈秒時間時截到微秒以相容 Python 3.10。
+
+bet_day 依官方前端 `betDay ?? ""` 處理：狀態有值時保留原格式（YYYYMMDD 或 YYYY-MM-DD）並須為同一天，不同天就停止；狀態沒有此欄位時送空字串，由伺服器決定當日輪次，工具不以本機日期猜填。2026-11-28 版本在缺少時直接停止，是排程未投入的可能原因（未取得排程紀錄確認），2026-12-10 修正。
 
 抽獎活動從 2026-11-11 08:00 至 2027-01-01 23:59；工具在活動窗外不查抽獎 API。每日投入上限採台北時間 16:00 與伺服器 bet_deadline 較早者，另核對 server_time；17:00 開獎。即使帳上仍有券或 session 有效，截止後也不投入。
 
