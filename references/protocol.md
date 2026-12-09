@@ -17,6 +17,8 @@ Headers：`Origin: https://www.swordofjustice.com`、`Referer: <該活動頁網�
 
 回應 JSON `code == 0` 時，`data` 內含 `aid`、`username`、`channelExtra`，後者帶 `roleId`、`roleName`、`serverId`、`serverName`。
 
+工具把 `serverName` 存成 session 的 `server_name`。舊版保存的 session 沒有這個欄位，`daily` 在登入仍有效時以 `login/info/account` 讀取，伺服器 ID 相符才補上。2026-12-10 實測 `channelExtra` 另有 `jobId`、`level`、`nickname` 等欄位，工具未使用。
+
 **token 本身在 `Set-Cookie` 裡**，不在 JSON body：
 
 ```

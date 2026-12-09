@@ -91,6 +91,14 @@ fn refresh_and_claim(
             continue;
         };
         if client.probe(site, session)?.is_ok() {
+            if session.server_name.is_none()
+                && let Some(name) = client.server_name(site, session)
+            {
+                let mut session = session.clone();
+                session.server_name = Some(name);
+                store.insert(site, session);
+                changed = true;
+            }
             continue;
         }
         out(&format!("{}：登入已失效，重新簽發", site.label()));

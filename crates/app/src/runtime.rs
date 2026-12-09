@@ -81,6 +81,8 @@ pub(crate) enum UpdateState {
 /// 帳號卡片顯示的資料；憑證本身不會進入介面。
 pub(crate) struct Account {
     pub role: Option<String>,
+    pub uid: Option<String>,
+    /// 伺服器名稱；舊登入資料尚未補上名稱時顯示伺服器 ID。
     pub server: Option<String>,
     pub expires: Option<DateTime<FixedOffset>>,
     pub sites: Vec<(&'static str, bool)>,
@@ -145,6 +147,7 @@ fn account(path: &Path) -> Account {
         Err(_) => {
             return Account {
                 role: None,
+                uid: None,
                 server: None,
                 expires: None,
                 sites: sites(None),
@@ -158,7 +161,8 @@ fn account(path: &Path) -> Account {
         .or_else(|| store.iter().next().map(|(_, s)| s));
     Account {
         role: role.and_then(|s| s.role_name.clone()),
-        server: role.and_then(|s| s.server_id.clone()),
+        uid: role.and_then(|s| s.role_id.clone()),
+        server: role.and_then(|s| s.server_name.clone().or_else(|| s.server_id.clone())),
         expires: role
             .and_then(|s| {
                 s.role_info_token

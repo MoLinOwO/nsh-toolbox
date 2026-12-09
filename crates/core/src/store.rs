@@ -61,6 +61,9 @@ pub struct Session {
     /// 角色名稱。
     #[serde(default)]
     pub role_name: Option<String>,
+    /// 伺服器名稱（例如「緣定今生」）。舊版沒有保存，每日流程會補上。
+    #[serde(default)]
+    pub server_name: Option<String>,
     /// 擷取或簽發時間。
     #[serde(default)]
     pub captured_at: Option<String>,
@@ -112,6 +115,7 @@ impl Session {
             role_id: Some("fake-role".to_owned()),
             server_id: Some("fake-server".to_owned()),
             role_name: None,
+            server_name: None,
             captured_at: None,
             role_info_exp: None,
             extra: Map::new(),

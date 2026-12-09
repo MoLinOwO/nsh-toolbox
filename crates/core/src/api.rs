@@ -164,6 +164,16 @@ impl Client {
         self.get(site, session, LOGIN_INFO_PATH)
     }
 
+    /// 從唯讀的帳號資訊讀出伺服器名稱；伺服器 ID 與 session 不符或查詢失敗時回傳 `None`。
+    pub fn server_name(&self, site: Site, session: &Session) -> Option<String> {
+        let info = self.login_info(site, session).ok()?;
+        let extra = info.get("channelExtra")?;
+        if id_text(extra.get("serverId")) != session.server_id {
+            return None;
+        }
+        extra.get("serverName")?.as_str().map(str::to_owned)
+    }
+
     /// 以 roleInfoToken 為活動簽發 account token，並建立新的 session。
     ///
     /// # Errors
@@ -250,6 +260,10 @@ impl Client {
             server_id: id_text(extra.get("serverId")),
             role_name: extra
                 .get("roleName")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            server_name: extra
+                .get("serverName")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             captured_at: Some(now.format("%Y-%m-%dT%H:%M:%S").to_string()),
@@ -394,7 +408,7 @@ mod tests {
             Ok(Response {
                 status: 200,
                 set_cookies: vec![format!("{ACCOUNT_COOKIE}=fresh-token; Path=/; HttpOnly")],
-                body: json!({"code": 0, "data": {"aid": 77, "channelExtra": {"roleId": "r1", "serverId": 9}}}).to_string(),
+                body: json!({"code": 0, "data": {"aid": 77, "channelExtra": {"roleId": "r1", "serverId": 9, "serverName": "緣定今生"}}}).to_string(),
             })
         }));
         let session = client
@@ -403,11 +417,34 @@ mod tests {
         assert_eq!(session.account_token, "fresh-token");
         assert_eq!(session.aid.as_deref(), Some("77"));
         assert_eq!(session.server_id.as_deref(), Some("9"));
+        assert_eq!(session.server_name.as_deref(), Some("緣定今生"));
         let call = &transport.calls()[0];
         assert!(call.query.contains(&(
             "activityName".to_owned(),
             Site::Official.activity().to_owned()
         )));
+    }
+
+    #[test]
+    fn server_name_requires_matching_server_id() {
+        let reply = |server: u32| {
+            MockTransport::new(move |_| {
+                Ok(Response {
+                    status: 200,
+                    set_cookies: Vec::new(),
+                    body: json!({"code": 0, "data": {"channelExtra": {"serverId": server, "serverName": "緣定今生"}}}).to_string(),
+                })
+            })
+        };
+        let mut session = Session::for_test(Site::Vip);
+        session.server_id = Some("2103".to_owned());
+        let (matching, _) = client(reply(2103));
+        assert_eq!(
+            matching.server_name(Site::Vip, &session).as_deref(),
+            Some("緣定今生")
+        );
+        let (other, _) = client(reply(9));
+        assert_eq!(other.server_name(Site::Vip, &session), None);
     }
 
     #[test]

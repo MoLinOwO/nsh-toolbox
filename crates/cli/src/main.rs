@@ -378,9 +378,10 @@ fn restore(context: &Context, site: Site, with_browser: bool) -> CmdResult {
     }
     println!("已更新 {}", context.store_path.display());
     println!(
-        "  role_id={} server_id={} role_name={}",
+        "  role_id={} server_id={} server_name={} role_name={}",
         session.role_id.as_deref().unwrap_or("?"),
         session.server_id.as_deref().unwrap_or("?"),
+        session.server_name.as_deref().unwrap_or("?"),
         session.role_name.as_deref().unwrap_or("?")
     );
     store.insert(site, session);
