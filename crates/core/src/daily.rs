@@ -5,7 +5,7 @@ use std::path::Path;
 use chrono::{DateTime, FixedOffset};
 
 use crate::api::Client;
-use crate::benefits::{self, Mode, Selection};
+use crate::benefits::{self, Mode, RunReport, Selection};
 use crate::error::Error;
 use crate::store::Store;
 
@@ -29,6 +29,8 @@ pub struct DailyRun {
     pub outcome: Outcome,
     /// 輸出紀錄。
     pub log: Vec<String>,
+    /// 領獎與抽獎的結構化結果；流程在領獎前停止時為 `None`。
+    pub report: Option<RunReport>,
 }
 
 /// 執行一次每日流程。
@@ -38,21 +40,22 @@ pub struct DailyRun {
 pub fn run_once(client: &Client, store_path: &Path, out: &mut dyn FnMut(&str)) -> DailyRun {
     let started_at = client.now();
     let mut log = Vec::new();
-    let outcome = {
+    let (outcome, report) = {
         let mut emit = |line: &str| {
             log.push(line.to_owned());
             out(line);
         };
         match refresh_and_claim(client, store_path, &mut emit) {
-            Ok(()) => Outcome::Done,
-            Err(Error::NeedsBinding(message)) => Outcome::NeedsBinding(message),
-            Err(error) => Outcome::Failed(error.to_string()),
+            Ok(report) => (Outcome::Done, Some(report)),
+            Err(Error::NeedsBinding(message)) => (Outcome::NeedsBinding(message), None),
+            Err(error) => (Outcome::Failed(error.to_string()), None),
         }
     };
     DailyRun {
         started_at,
         outcome,
         log,
+        report,
     }
 }
 
@@ -60,7 +63,7 @@ fn refresh_and_claim(
     client: &Client,
     store_path: &Path,
     out: &mut dyn FnMut(&str),
-) -> crate::Result<()> {
+) -> crate::Result<RunReport> {
     let mut store = Store::load(store_path)?;
     if store.is_empty() {
         return Err(Error::NeedsBinding("尚未綁定帳號，請先完成綁定".to_owned()));
@@ -98,6 +101,5 @@ fn refresh_and_claim(
     if changed {
         store.save(store_path)?;
     }
-    benefits::run(client, &store, Selection::All, Mode::Claim, out)?;
-    Ok(())
+    benefits::run(client, &store, Selection::All, Mode::Claim, out)
 }

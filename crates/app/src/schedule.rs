@@ -1,4 +1,6 @@
 //! 使用台北牆上時間判斷預定執行、補跑及重試。
+use crate::summary::Summary;
+use crate::theme::{Accent, ThemeMode};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeDelta};
 use nsh_benefits_core::taipei;
 use serde::{Deserialize, Serialize};
@@ -11,6 +13,17 @@ pub(crate) struct Settings {
     pub time: NaiveTime,
     pub paused: bool,
     pub autostart: bool,
+    #[serde(default)]
+    pub theme: ThemeMode,
+    #[serde(default)]
+    pub accent: Accent,
+    /// 自動下載並安裝 GitHub Releases 的新版本。
+    #[serde(default = "enabled")]
+    pub auto_update: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 mod hhmm {
@@ -37,6 +50,9 @@ impl Default for Settings {
             time: NaiveTime::from_hms_opt(0, 10, 0).expect("有效的預設時間"),
             paused: false,
             autostart: false,
+            theme: ThemeMode::System,
+            accent: Accent::Jade,
+            auto_update: true,
         }
     }
 }
@@ -61,6 +77,9 @@ pub(crate) struct History {
     pub last: Option<Attempt>,
     pub success_day: Option<NaiveDate>,
     pub binding_day: Option<NaiveDate>,
+    /// 最近一次完成時各活動的摘要。
+    #[serde(default)]
+    pub today: Vec<Summary>,
 }
 
 pub(crate) fn next(
@@ -154,5 +173,13 @@ mod tests {
         history.binding_day = None;
         history.success_day = Some(at("00:00").date_naive());
         assert_eq!(next(at("10:00"), &settings, &history, true), tomorrow);
+    }
+    #[test]
+    fn older_settings_files_still_load() {
+        let old: Settings =
+            serde_json::from_str(r#"{"time":"00:10","paused":false,"autostart":true}"#)
+                .expect("舊版設定檔");
+        assert!(old.autostart && old.auto_update);
+        assert_eq!((old.theme, old.accent), (ThemeMode::System, Accent::Jade));
     }
 }

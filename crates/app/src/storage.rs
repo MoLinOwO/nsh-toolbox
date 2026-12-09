@@ -103,13 +103,13 @@ pub(crate) fn append(path: &Path, line: &str) -> Result<()> {
     writeln!(file, "{line}")?;
     Ok(())
 }
-pub(crate) fn tail(path: &Path) -> Result<Vec<String>> {
+pub(crate) fn tail(path: &Path, limit: usize) -> Result<Vec<String>> {
     let data = match fs::read_to_string(path) {
         Ok(data) => data,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let mut lines: Vec<_> = data.lines().rev().take(8).map(str::to_owned).collect();
+    let mut lines: Vec<_> = data.lines().rev().take(limit).map(str::to_owned).collect();
     lines.reverse();
     Ok(lines)
 }

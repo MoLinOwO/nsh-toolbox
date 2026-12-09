@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-benefits"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "clap",
@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-benefits-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3584,15 +3584,17 @@ dependencies = [
  "nsh-benefits-core",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tray-icon",
+ "ureq",
  "winreg",
  "winresource",
 ]
 
 [[package]]
 name = "nsh-benefits-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",

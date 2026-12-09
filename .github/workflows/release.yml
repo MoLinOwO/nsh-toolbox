@@ -17,8 +17,14 @@ jobs:
         include:
           - platform: windows-latest
             archive: nsh-benefits-windows-x64.zip
+            app: nsh-benefits-app-windows-x64.exe
+            cli: nsh-benefits-windows-x64.exe
+            checksums: SHA256SUMS-windows-x64.txt
           - platform: ubuntu-22.04
             archive: nsh-benefits-linux-x64.tar.gz
+            app: nsh-benefits-app-linux-x64
+            cli: nsh-benefits-linux-x64
+            checksums: SHA256SUMS-linux-x64.txt
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +62,12 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/release/nsh-benefits.exe, target/release/nsh-benefits-app.exe, README.md dist/
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.archive }}
+          Copy-Item target/release/nsh-benefits-app.exe '${{ matrix.app }}'
+          Copy-Item target/release/nsh-benefits.exe '${{ matrix.cli }}'
+          @('${{ matrix.app }}', '${{ matrix.cli }}') | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $_"
+          } | Set-Content -LiteralPath '${{ matrix.checksums }}' -Encoding ascii
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
@@ -63,14 +75,27 @@ jobs:
           mkdir dist
           cp target/release/nsh-benefits target/release/nsh-benefits-app README.md dist/
           tar -czf ${{ matrix.archive }} -C dist .
+          cp target/release/nsh-benefits-app '${{ matrix.app }}'
+          cp target/release/nsh-benefits '${{ matrix.cli }}'
+          sha256sum '${{ matrix.app }}' '${{ matrix.cli }}' > '${{ matrix.checksums }}'
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
+          path: |
+            ${{ matrix.archive }}
+            ${{ matrix.app }}
+            ${{ matrix.cli }}
+            ${{ matrix.checksums }}
+          if-no-files-found: error
 
       - name: Publish release assets
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.archive }}
+          files: |
+            ${{ matrix.archive }}
+            ${{ matrix.app }}
+            ${{ matrix.cli }}
+            ${{ matrix.checksums }}
+          fail_on_unmatched_files: true

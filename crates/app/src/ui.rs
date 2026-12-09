@@ -1,9 +1,15 @@
-//! 主視窗、鍵盤操作與原生系統匣選單。
-use crate::runtime::{Action, Runtime};
+//! 主視窗：左側導覽（總覽／紀錄／設定）、可自訂主題，以及原生系統匣選單。
+use crate::{
+    runtime::{Action, Model, Runtime, UpdateState},
+    summary::Tone,
+    theme::{Accent, Palette, ThemeMode},
+    updater,
+};
 use anyhow::Result;
 use gpui_kit::{
-    App, AppContext, Bounds, Context, Div, IntoElement, QuitMode, Render, Role, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, AppContext, Bounds, Context, Div, FontWeight, IntoElement, QuitMode, Render, Rgba, Role,
+    SharedString, Stateful, Subscription, TitlebarOptions, Toggled, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
 };
 use std::{sync::Arc, time::Duration};
 use tray_icon::{
@@ -12,105 +18,858 @@ use tray_icon::{
 };
 
 const TITLE: &str = "逆水寒每日福利";
-struct Dashboard(Arc<Runtime>);
-fn panel(title: &'static str) -> Div {
+#[cfg(windows)]
+const FONT: &str = "Microsoft JhengHei UI";
+#[cfg(not(windows))]
+const FONT: &str = "Noto Sans CJK TC";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Log,
+    Settings,
+}
+
+impl Page {
+    const ALL: [Self; 3] = [Self::Overview, Self::Log, Self::Settings];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "總覽",
+            Self::Log => "紀錄",
+            Self::Settings => "設定",
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            Self::Overview => "nav-overview",
+            Self::Log => "nav-log",
+            Self::Settings => "nav-settings",
+        }
+    }
+}
+
+struct Dashboard {
+    runtime: Arc<Runtime>,
+    page: Page,
+    _appearance: Subscription,
+}
+
+fn tone(p: &Palette, tone: Tone) -> (Rgba, Rgba) {
+    match tone {
+        Tone::Good => (p.good, p.good_soft),
+        Tone::Warn => (p.warn, p.warn_soft),
+        Tone::Neutral => (p.muted, p.neutral_soft),
+    }
+}
+
+fn dot(color: Rgba) -> Div {
+    div().size_2().flex_shrink_0().rounded_full().bg(color)
+}
+
+fn chip(label: impl Into<SharedString>, fg: Rgba, bg: Rgba) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .text_xs()
+        .bg(bg)
+        .text_color(fg)
+        .child(label.into())
+}
+
+fn card(p: &Palette, title: &'static str) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded_md()
-        .bg(rgb(0xffffff))
-        .child(div().text_lg().text_color(rgb(0x17675f)).child(title))
+        .gap_3()
+        .p_4()
+        .rounded_lg()
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.muted)
+                .child(title),
+        )
 }
-impl Dashboard {
-    fn button(&self, id: &'static str, label: String, action: Action) -> impl IntoElement {
-        let runtime = self.0.clone();
+
+/// 可用鍵盤聚焦的按鈕；停用時不接受點擊。
+fn button(
+    runtime: &Arc<Runtime>,
+    p: &Palette,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    action: Action,
+    primary: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    let label = label.into();
+    let (fg, bg) = if primary {
+        (p.on_accent, p.accent)
+    } else {
+        (p.accent, p.accent_soft)
+    };
+    let el = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .accessibility_id(id)
+        .px_4()
+        .py_1p5()
+        .rounded_md()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .bg(bg)
+        .text_color(fg)
+        .border_2()
+        .border_color(gpui_kit::transparent_black())
+        .child(label);
+    if !enabled {
+        return el.opacity(0.45);
+    }
+    let runtime = runtime.clone();
+    let focus = p.text;
+    el.focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.88))
+        .focus(move |s| s.border_color(focus))
+        .on_click(move |_, _, _| runtime.act(action))
+}
+
+/// 一整列可點的開關：左側說明，右側滑塊。
+fn switch(
+    runtime: &Arc<Runtime>,
+    p: &Palette,
+    id: &'static str,
+    label: &'static str,
+    hint: &'static str,
+    on: bool,
+    action: Action,
+) -> Stateful<Div> {
+    let runtime = runtime.clone();
+    let (track, knob) = if on {
+        (p.accent, p.on_accent)
+    } else {
+        (p.border, p.surface)
+    };
+    let focus = p.accent;
+    let hover = p.hover;
+    div()
+        .id(id)
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .accessibility_id(id)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .hover(move |s| s.bg(hover))
+        .focus(move |s| s.border_color(focus))
+        .on_click(move |_, _, _| runtime.act(action))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(div().text_sm().child(label))
+                .child(div().text_xs().text_color(p.muted).child(hint)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .w(px(38.))
+                .h(px(22.))
+                .p(px(3.))
+                .rounded_full()
+                .bg(track)
+                .when(on, |d| d.justify_end())
+                .child(div().size(px(16.)).rounded_full().bg(knob)),
+        )
+}
+
+fn stepper(
+    runtime: &Arc<Runtime>,
+    p: &Palette,
+    name: &'static str,
+    value: String,
+    ids: [&'static str; 2],
+    actions: [Action; 2],
+) -> Div {
+    let small = |id: &'static str, sign: &'static str, action: Action| {
+        let runtime = runtime.clone();
+        let focus = p.accent;
         div()
             .id(id)
             .role(Role::Button)
-            .aria_label(label.clone())
+            .aria_label(format!(
+                "{name}{}",
+                if sign == "−" { "減少" } else { "增加" }
+            ))
             .accessibility_id(id)
             .focusable()
             .tab_stop(true)
             .cursor_pointer()
-            .px_3()
-            .py_1()
+            .size_8()
+            .flex()
+            .items_center()
+            .justify_center()
             .rounded_md()
-            .bg(rgb(0x195b58))
-            .text_color(rgb(0xffffff))
-            .hover(|s| s.bg(rgb(0x236e66)))
-            .focus(|s| s.border_2().border_color(rgb(0xe4ab44)))
+            .bg(p.accent_soft)
+            .text_color(p.accent)
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .hover(|s| s.opacity(0.8))
+            .focus(move |s| s.border_color(focus))
             .on_click(move |_, _, _| runtime.act(action))
-            .child(label)
+            .child(sign)
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(div().text_xs().text_color(p.muted).w(px(28.)).child(name))
+        .child(small(ids[0], "−", actions[0]))
+        .child(
+            div()
+                .w(px(44.))
+                .flex()
+                .justify_center()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(value),
+        )
+        .child(small(ids[1], "+", actions[1]))
+}
+
+fn update_text(state: &UpdateState) -> String {
+    match state {
+        UpdateState::Idle => "尚未檢查".into(),
+        UpdateState::Checking => "檢查中…".into(),
+        UpdateState::UpToDate => "已是最新版本".into(),
+        UpdateState::Available(v) => format!("有新版本 v{v} 可安裝"),
+        UpdateState::Installing(v) => format!("正在下載並安裝 v{v}…"),
+        UpdateState::Failed(e) => e.clone(),
     }
 }
-impl Render for Dashboard {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let m = self.0.model();
-        let settings = &m.settings;
-        let row = || div().flex().flex_wrap().gap_2();
+
+impl Dashboard {
+    fn sidebar(&self, m: &Model, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let (status, status_tone) = m.status();
+        let nav = Page::ALL.map(|page| {
+            let selected = page == self.page;
+            let focus = p.accent;
+            let hover = p.hover;
+            div()
+                .id(page.id())
+                .role(Role::Tab)
+                .aria_label(page.label())
+                .aria_selected(selected)
+                .accessibility_id(page.id())
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .text_sm()
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .focus(move |s| s.border_color(focus))
+                .map(|d| {
+                    if selected {
+                        d.bg(p.accent_soft)
+                            .text_color(p.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    } else {
+                        d.text_color(p.muted).hover(move |s| s.bg(hover))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.page = page;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h(px(14.))
+                        .rounded_full()
+                        .when(selected, |d| d.bg(p.accent)),
+                )
+                .child(page.label())
+        });
         div()
-            .id("dashboard")
-            .size_full()
-            .overflow_y_scroll()
-            .font_family("Microsoft JhengHei UI")
-            .bg(rgb(0xeef4f3))
-            .text_color(rgb(0x192f31))
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(196.))
+            .h_full()
+            .p_3()
+            .gap_1()
+            .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .pt_2()
+                    .pb_4()
+                    .child(
+                        div()
+                            .size_8()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(p.accent)
+                            .text_color(p.on_accent)
+                            .font_weight(FontWeight::BOLD)
+                            .child("逆"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(TITLE),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child("台服官網福利")),
+                    ),
+            )
+            .children(nav)
+            .child(div().flex_1())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .p_4()
+                    .gap_1()
+                    .p_3()
+                    .rounded_md()
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .child(dot(tone(p, status_tone).0))
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!("下次　{}", m.next_label())),
+                    ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .pt_2()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(format!("v{}", updater::current_version())),
+            )
+    }
+
+    fn overview(&self, m: &Model, p: &Palette) -> Div {
+        let r = &self.runtime;
+        let (status, status_tone) = m.status();
+        let (fg, bg) = tone(p, status_tone);
+        let hero = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .rounded_lg()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size_10()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(bg)
+                            .child(div().size_3().rounded_full().bg(fg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(status),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(p.muted)
+                                    .child(format!("下次執行 {}（台北時間）", m.next_label())),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child(format!("上次執行　{}", m.result())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
                     .gap_2()
-                    .child(panel("帳號狀態").children(m.account.clone()))
+                    .child(button(r, p, "run", "立即執行", Action::Run, true, !m.busy))
+                    .child(button(
+                        r,
+                        p,
+                        "bind",
+                        "綁定／重新綁定",
+                        Action::Bind,
+                        false,
+                        !m.busy,
+                    )),
+            );
+
+        let banner = |text: String, fg: Rgba, bg: Rgba| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .rounded_md()
+                .bg(bg)
+                .text_color(fg)
+                .text_sm()
+                .child(div().flex_1().child(text))
+        };
+
+        let a = &m.account;
+        let now = chrono::Utc::now();
+        let account = card(p, "帳號")
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(a.role.clone().unwrap_or_else(|| "尚未綁定角色".into())),
+            )
+            .when_some(a.server.clone(), |d, server| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .child(format!("伺服器　{server}")),
+                )
+            })
+            .when_some(a.expires, |d, expires| {
+                let days = (expires.with_timezone(&chrono::Utc) - now).num_days();
+                let left = if days < 0 {
+                    "已過期".to_owned()
+                } else {
+                    format!("剩 {days} 天")
+                };
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(if days < 3 { p.warn } else { p.muted })
+                        .child(format!(
+                            "憑證到期　{}（{left}）",
+                            expires.format("%m-%d %H:%M")
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(a.sites.iter().map(|(name, saved)| {
+                        if *saved {
+                            chip(format!("✓ {name}"), p.good, p.good_soft)
+                        } else {
+                            chip(format!("未綁定 {name}"), p.muted, p.neutral_soft)
+                        }
+                    })),
+            )
+            .when_some(a.error.clone(), |d, e| {
+                d.child(div().text_sm().text_color(p.warn).child(e))
+            });
+
+        let rows = if m.summary_is_today() {
+            m.history.today.clone()
+        } else {
+            Vec::new()
+        };
+        let today = card(p, "今日進度").map(|d| {
+            if rows.is_empty() {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .child("今天還沒有完成的執行紀錄"),
+                )
+            } else {
+                d.children(rows.into_iter().map(|row| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .child(div().pt(px(7.)).child(dot(tone(p, row.tone).0)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(row.title),
+                                )
+                                .child(div().text_xs().text_color(p.muted).child(row.detail)),
+                        )
+                }))
+            }
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(hero)
+            .when(!m.notice.is_empty(), |d| {
+                d.child(banner(m.notice.clone(), p.warn, p.warn_soft))
+            })
+            .map(|d| match &m.update {
+                UpdateState::Available(v) => d.child(
+                    banner(format!("有新版本 v{v}"), p.accent, p.accent_soft).child(button(
+                        r,
+                        p,
+                        "install-banner",
+                        "立即更新",
+                        Action::InstallUpdate,
+                        true,
+                        !m.busy,
+                    )),
+                ),
+                UpdateState::Installing(v) => {
+                    d.child(banner(format!("正在更新到 v{v}…"), p.accent, p.accent_soft))
+                }
+                _ => d,
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(div().flex_1().min_w(px(260.)).child(account))
+                    .child(div().flex_1().min_w(px(260.)).child(today)),
+            )
+    }
+
+    fn log(m: &Model, p: &Palette) -> Div {
+        card(p, "執行紀錄（最新在上）").map(|d| {
+            if m.lines.is_empty() {
+                d.child(div().text_sm().text_color(p.muted).child("尚無紀錄"))
+            } else {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(m.lines.iter().rev().map(|line| {
+                            div()
+                                .py_1()
+                                .border_b_1()
+                                .border_color(p.border)
+                                .text_sm()
+                                .child(line.clone())
+                        })),
+                )
+            }
+        })
+    }
+
+    fn settings(&self, m: &Model, p: &Palette) -> Div {
+        let r = &self.runtime;
+        let s = &m.settings;
+        let schedule = card(p, "排程")
+            .child(div().text_sm().child("每日執行時間（台北時間）"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_6()
+                    .child(stepper(
+                        r,
+                        p,
+                        "時",
+                        s.time.format("%H").to_string(),
+                        ["hour-down", "hour-up"],
+                        [Action::HourDown, Action::HourUp],
+                    ))
+                    .child(stepper(
+                        r,
+                        p,
+                        "分",
+                        s.time.format("%M").to_string(),
+                        ["minute-down", "minute-up"],
+                        [Action::MinuteDown, Action::MinuteUp],
+                    )),
+            )
+            .child(switch(
+                r,
+                p,
+                "schedule",
+                "啟用每日排程",
+                "關閉後只在按「立即執行」時執行",
+                !s.paused,
+                Action::Pause,
+            ))
+            .child(switch(
+                r,
+                p,
+                "autostart",
+                "開機自動啟動",
+                "登入後在系統匣背景執行",
+                s.autostart,
+                Action::Autostart,
+            ));
+
+        let modes = ThemeMode::ALL.map(|mode| {
+            let selected = s.theme == mode;
+            let runtime = r.clone();
+            let id: &'static str = match mode {
+                ThemeMode::System => "theme-system",
+                ThemeMode::Light => "theme-light",
+                ThemeMode::Dark => "theme-dark",
+            };
+            let focus = p.accent;
+            let hover = p.hover;
+            div()
+                .id(id)
+                .role(Role::RadioButton)
+                .aria_label(mode.label())
+                .aria_selected(selected)
+                .accessibility_id(id)
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex_1()
+                .flex()
+                .justify_center()
+                .py_1()
+                .rounded_md()
+                .text_sm()
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
+                .focus(move |st| st.border_color(focus))
+                .map(|d| {
+                    if selected {
+                        d.bg(p.surface)
+                            .text_color(p.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    } else {
+                        d.text_color(p.muted).hover(move |st| st.bg(hover))
+                    }
+                })
+                .on_click(move |_, _, _| runtime.act(Action::Theme(mode)))
+                .child(mode.label())
+        });
+        let accents = Accent::ALL.map(|accent| {
+            let selected = s.accent == accent;
+            let runtime = r.clone();
+            let id: &'static str = match accent {
+                Accent::Jade => "accent-jade",
+                Accent::Indigo => "accent-indigo",
+                Accent::Crimson => "accent-crimson",
+                Accent::Amber => "accent-amber",
+                Accent::Wisteria => "accent-wisteria",
+                Accent::Ink => "accent-ink",
+            };
+            div()
+                .id(id)
+                .role(Role::RadioButton)
+                .aria_label(accent.label())
+                .aria_selected(selected)
+                .accessibility_id(id)
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .on_click(move |_, _, _| runtime.act(Action::Accent(accent)))
+                .child(
+                    div()
+                        .size_8()
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if selected { p.text } else { p.border })
+                        .p(px(3.))
+                        .child(div().size_full().rounded_full().bg(p.swatch(accent))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if selected { p.text } else { p.muted })
+                        .child(accent.label()),
+                )
+        });
+        let appearance = card(p, "外觀")
+            .child(div().text_sm().child("明暗模式"))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .p_1()
+                    .rounded_lg()
+                    .bg(p.neutral_soft)
+                    .max_w(px(360.))
+                    .children(modes),
+            )
+            .child(div().text_sm().child("強調色"))
+            .child(div().flex().flex_wrap().gap_4().children(accents));
+
+        let working = matches!(m.update, UpdateState::Checking | UpdateState::Installing(_));
+        let update = card(p, "更新")
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        panel("今日進度")
-                            .child(format!("上次執行　{}", m.result()))
-                            .child(format!("下次執行　{}（台北時間）", m.next_label()))
-                            .child(
-                                row()
-                                    .child(self.button("run", "立即執行".into(), Action::Run))
-                                    .child(self.button(
-                                        "bind",
-                                        "綁定／重新綁定".into(),
-                                        Action::Bind,
-                                    )),
-                            ),
+                        div()
+                            .text_sm()
+                            .child(format!("目前版本 v{}", updater::current_version())),
                     )
-                    .when(!m.notice.is_empty(), |d| {
-                        d.child(div().text_color(rgb(0x9c3714)).child(m.notice.clone()))
-                    })
                     .child(
-                        panel("設定")
-                            .child(format!("每日執行時間　{}", settings.time.format("%H:%M")))
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(update_text(&m.update)),
+                    ),
+            )
+            .child(switch(
+                r,
+                p,
+                "auto-update",
+                "自動更新",
+                "每天檢查 GitHub 新版本，驗證 SHA-256 後自動安裝並重新啟動",
+                s.auto_update,
+                Action::AutoUpdate,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(button(
+                        r,
+                        p,
+                        "check-update",
+                        "檢查更新",
+                        Action::CheckUpdate,
+                        false,
+                        !working && !m.busy,
+                    ))
+                    .when(matches!(m.update, UpdateState::Available(_)), |d| {
+                        d.child(button(
+                            r,
+                            p,
+                            "install-update",
+                            "立即更新",
+                            Action::InstallUpdate,
+                            true,
+                            !m.busy,
+                        ))
+                    }),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(schedule)
+            .child(appearance)
+            .child(update)
+    }
+}
+
+impl Render for Dashboard {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let runtime = self.runtime.clone();
+        let m = runtime.model();
+        let p = Palette::new(m.settings.theme, m.settings.accent, window.appearance());
+        let page = match self.page {
+            Page::Overview => self.overview(&m, &p),
+            Page::Log => Self::log(&m, &p),
+            Page::Settings => self.settings(&m, &p),
+        };
+        let sidebar = self.sidebar(&m, &p, cx);
+        div()
+            .flex()
+            .size_full()
+            .font_family(FONT)
+            .bg(p.bg)
+            .text_color(p.text)
+            .child(sidebar)
+            .child(
+                div()
+                    .id("content")
+                    .flex_1()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .p_6()
                             .child(
-                                row()
-                                    .child(self.button("hour", "小時 +1".into(), Action::Hour))
-                                    .child(self.button("minute", "分鐘 +1".into(), Action::Minute))
-                                    .child(self.button(
-                                        "autostart",
-                                        format!(
-                                            "開機自動啟動：{}",
-                                            if settings.autostart { "開" } else { "關" }
-                                        ),
-                                        Action::Autostart,
-                                    ))
-                                    .child(
-                                        self.button(
-                                            "pause",
-                                            if settings.paused {
-                                                "恢復排程"
-                                            } else {
-                                                "暫停排程"
-                                            }
-                                            .into(),
-                                            Action::Pause,
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .child(panel("最近紀錄").children(m.lines.clone())),
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.page.label()),
+                            )
+                            .child(page),
+                    ),
             )
     }
 }
@@ -124,10 +883,10 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(660.), px(740.)),
+                size(px(920.), px(660.)),
                 cx,
             ))),
-            window_min_size: Some(size(px(420.), px(360.))),
+            window_min_size: Some(size(px(640.), px(480.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(TITLE.into()),
                 ..Default::default()
@@ -135,10 +894,17 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
             ..Default::default()
         },
         cx,
-        |_, cx| cx.new(|_| Dashboard(runtime.clone())),
+        |window, cx| {
+            cx.new(|cx| Dashboard {
+                runtime: runtime.clone(),
+                page: Page::Overview,
+                _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            })
+        },
     )?;
     Ok(())
 }
+
 fn start(runtime: Arc<Runtime>, cx: &mut App) -> Result<()> {
     let menu = Menu::new();
     let show = MenuItem::new("開啟視窗", true, None);
@@ -179,6 +945,13 @@ fn start(runtime: Arc<Runtime>, cx: &mut App) -> Result<()> {
                 }
             }
             let m = runtime.model();
+            if m.exit {
+                // 新版本已啟動，正在等待單一實例鎖。
+                drop(m);
+                runtime.stop();
+                cx.update(|cx| cx.quit());
+                return;
+            }
             if revision != Some(m.revision) {
                 revision = Some(m.revision);
                 pause.set_text(if m.settings.paused {
@@ -188,7 +961,7 @@ fn start(runtime: Arc<Runtime>, cx: &mut App) -> Result<()> {
                 });
                 run.set_enabled(!m.busy);
                 let tip = if m.notice.is_empty() {
-                    m.result()
+                    m.status().0.to_owned()
                 } else {
                     m.notice.clone()
                 };
@@ -206,6 +979,7 @@ fn start(runtime: Arc<Runtime>, cx: &mut App) -> Result<()> {
     .detach();
     Ok(())
 }
+
 pub(crate) fn run(runtime: Arc<Runtime>) -> Result<()> {
     #[cfg(target_os = "linux")]
     let app = gpui_kit::platform::linux(gpui_kit::WindowingModes::X11);

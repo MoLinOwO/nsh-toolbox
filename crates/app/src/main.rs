@@ -5,13 +5,28 @@ mod binding;
 mod runtime;
 mod schedule;
 mod storage;
+mod summary;
+mod theme;
 mod ui;
+mod updater;
+
+use std::time::{Duration, Instant};
 
 fn main() -> anyhow::Result<()> {
     let paths = storage::Paths::discover()?;
-    let Some(_instance) = paths.acquire()? else {
-        return Ok(());
+    // 自動更新後，新版會比舊版早一點啟動；稍等舊版釋放單一實例鎖。
+    let wait = std::env::args().any(|arg| arg == updater::AFTER_UPDATE_ARG);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let _instance = loop {
+        match paths.acquire()? {
+            Some(lock) => break lock,
+            None if wait && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            None => return Ok(()),
+        }
     };
+    updater::cleanup_old();
     match runtime::Runtime::load(paths) {
         Ok(runtime) => ui::run(runtime),
         Err(error) => {

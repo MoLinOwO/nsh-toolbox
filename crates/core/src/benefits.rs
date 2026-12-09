@@ -235,8 +235,10 @@ impl Reward {
                 .filter(|name| !name.is_empty())
                 .map_or_else(|| format!("禮包 {id}"), str::to_owned),
             Self::LoginMilestone => format!("登入 {id} 天獎勵"),
-            Self::Task => format!("活動任務 {id}"),
-            Self::PersonalMilestone => format!("週年個人里程碑 {id}"),
+            Self::Task => {
+                anniversary_task_name(id).map_or_else(|| format!("活動任務 {id}"), str::to_owned)
+            }
+            Self::PersonalMilestone => format!("個人累積完成 {id} 項"),
         };
         Ok(ItemReport {
             kind: identify(id),
@@ -244,6 +246,34 @@ impl Reward {
             status,
         })
     }
+}
+
+/// 二週年任務的官方名稱，來自活動設定表 `ccc-tasks` 的 task_name_zh_hant。
+// ponytail: 2026-11-28 抄錄的固定表；官方新增任務時顯示「活動任務 <id>」，需再核對設定表。
+fn anniversary_task_name(id: u64) -> Option<&'static str> {
+    Some(match id {
+        1001 => "查看今日爆料",
+        1002 => "預約新賽年",
+        1003 => "前往Discord並加入社群",
+        1004 => "前往Facebook並點擊追蹤",
+        1005 => "查看3位隊員的角色名片",
+        1006 => "查看5位隊員的角色名片",
+        2101 => "領取日課點100點獎勵一次",
+        2102 => "領取日課點100點獎勵三次",
+        2103 => "領取日課點100點獎勵五次",
+        2104 => "領取日課點100點獎勵七次",
+        2105 => "完成賽年導引－揚帆起",
+        2106 => "完成賽年導引－乘風去",
+        2107 => "完成賽年導引－逐浪行",
+        2108 => "完成賽年導引－瀚海志",
+        3101 => "與隊員完成一次燃心畫境",
+        3102 => "與隊員完成五次共同探索",
+        3103 => "與隊員完成一局逆水俠棋",
+        3104 => "與隊員完成一次萌萌泥互動",
+        3105 => "與隊員完成一次戰場或公平論武",
+        3106 => "與隊員完成一次星夢樂園多人玩法",
+        _ => return None,
+    })
 }
 
 #[derive(Default)]
