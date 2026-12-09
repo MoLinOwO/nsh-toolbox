@@ -83,7 +83,7 @@ fn summarize(site: Site, statuses: &[ItemStatus], lottery: Option<Status>) -> Ve
     }];
     if let Some(status) = lottery {
         let tone = match status {
-            Status::Confirmed | Status::AlreadyParticipated { .. } => Tone::Good,
+            Status::Confirmed { .. } | Status::AlreadyParticipated { .. } => Tone::Good,
             Status::NotStarted | Status::Ended => Tone::Neutral,
             _ => Tone::Warn,
         };
@@ -114,14 +114,18 @@ mod tests {
     fn official_and_lottery_rows() {
         let rows = summarize(Site::Official, &[ItemStatus::Claimed], None);
         assert_eq!(rows[0].detail, "今日簽到：本次完成");
-        let rows = summarize(Site::Anniversary2026, &[], Some(Status::Confirmed));
+        let rows = summarize(
+            Site::Anniversary2026,
+            &[],
+            Some(Status::Confirmed { tickets: 3 }),
+        );
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].detail, "已確認今日投入 5 張");
+        assert_eq!(rows[1].detail, "已確認今日投入 3 張");
         assert_eq!(rows[1].tone, Tone::Good);
         let rows = summarize(
             Site::Anniversary2026,
             &[],
-            Some(Status::InsufficientTickets),
+            Some(Status::InsufficientTickets { tickets: 3 }),
         );
         assert_eq!(rows[1].tone, Tone::Warn);
     }

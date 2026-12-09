@@ -1,18 +1,21 @@
-//! 視窗與匣選單共用同一個背景工作者：綁定、每日流程與自動更新依序執行，不會同時進行。
+//! 視窗與匣選單共用同一個背景工作者：綁定、各活動的每日流程與自動更新依序執行，不會同時進行。
 use crate::{
     binding,
-    schedule::{self, Attempt, History, ResultKind, Settings},
+    schedule::{self, Attempt, History, ResultKind, Settings, Task},
     storage::{self, Paths},
-    summary::{self, Tone},
+    summary::{self, Summary, Tone},
     theme::{Accent, ThemeMode},
     updater,
 };
 use anyhow::Result;
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use nsh_benefits_core::{
-    Client, Clock, Site, Store, SystemClock,
+    Client, Clock, Site, Store, SystemClock, WindowState,
+    benefits::Selection,
     daily::{self, Outcome},
-    default_store_path, expires_at, taipei,
+    default_store_path, expires_at,
+    lottery::MAX_TICKETS,
+    taipei,
 };
 use std::{
     path::{Path, PathBuf},
@@ -30,15 +33,23 @@ const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
+    /// 立即執行所有啟用的活動。
     Run,
+    /// 立即執行單一活動。
+    RunSite(Site),
     Bind,
     Pause,
     Autostart,
     AutoUpdate,
-    HourUp,
-    HourDown,
-    MinuteUp,
-    MinuteDown,
+    /// 切換單一活動的排程開關。
+    Toggle(Site),
+    HourUp(Site),
+    HourDown(Site),
+    MinuteUp(Site),
+    MinuteDown(Site),
+    /// 每日抽獎投入張數 +1／−1（1～5，不循環）。
+    TicketsUp,
+    TicketsDown,
     Theme(ThemeMode),
     Accent(Accent),
     CheckUpdate,
@@ -76,7 +87,8 @@ pub(crate) struct Model {
     pub update: UpdateState,
     /// 更新完成、新版本已啟動，介面應結束。
     pub exit: bool,
-    manual: bool,
+    /// 等待手動執行的活動。
+    queued: Vec<Site>,
     bind: bool,
     stop: bool,
     blocked: bool,
@@ -93,7 +105,7 @@ pub(crate) struct Runtime {
     wake: Condvar,
 }
 
-fn short_name(site: Site) -> &'static str {
+pub(crate) fn short_name(site: Site) -> &'static str {
     match site {
         Site::Vip => "會員中心",
         Site::Official => "週三小確幸",
@@ -162,7 +174,7 @@ impl Runtime {
             account: account(&store),
             notice: String::new(),
             busy: false,
-            manual: false,
+            queued: Vec::new(),
             bind: false,
             stop: false,
             blocked: false,
@@ -187,12 +199,22 @@ impl Runtime {
     pub fn act(&self, action: Action) {
         let mut m = self.model();
         let result = match action {
-            Action::Run | Action::Bind if m.blocked => {
+            Action::Run | Action::RunSite(_) | Action::Bind if m.blocked => {
                 Err(anyhow::anyhow!("請先修復狀態檔，再重新啟動"))
             }
-            Action::Run if m.busy || m.manual => Ok(()),
+            Action::Run | Action::RunSite(_) if m.busy => Ok(()),
             Action::Run => {
-                m.manual = true;
+                m.queue_enabled();
+                if m.queued.is_empty() {
+                    Err(anyhow::anyhow!("沒有啟用的任務，請到設定頁開啟"))
+                } else {
+                    Ok(())
+                }
+            }
+            Action::RunSite(site) => {
+                if !m.queued.contains(&site) {
+                    m.queued.push(site);
+                }
                 Ok(())
             }
             Action::Bind if m.busy || m.bind => Ok(()),
@@ -217,8 +239,12 @@ impl Runtime {
     }
     fn change(&self, m: &mut Model, action: Action) -> Result<()> {
         let mut s = m.settings.clone();
-        let shift = |s: &mut Settings, minutes: i64| {
-            s.time = s.time.overflowing_add_signed(TimeDelta::minutes(minutes)).0;
+        let shift = |s: &mut Settings, site: Site, minutes: i64| {
+            let task = s.task_mut(site);
+            task.time = task
+                .time
+                .overflowing_add_signed(TimeDelta::minutes(minutes))
+                .0;
         };
         match action {
             Action::Pause => s.paused = !s.paused,
@@ -227,10 +253,16 @@ impl Runtime {
                 s.autostart = !s.autostart;
                 storage::autostart(s.autostart)?;
             }
-            Action::HourUp => shift(&mut s, 60),
-            Action::HourDown => shift(&mut s, -60),
-            Action::MinuteUp => shift(&mut s, 5),
-            Action::MinuteDown => shift(&mut s, -5),
+            Action::Toggle(site) => {
+                let task = s.task_mut(site);
+                task.enabled = !task.enabled;
+            }
+            Action::HourUp(site) => shift(&mut s, site, 60),
+            Action::HourDown(site) => shift(&mut s, site, -60),
+            Action::MinuteUp(site) => shift(&mut s, site, 5),
+            Action::MinuteDown(site) => shift(&mut s, site, -5),
+            Action::TicketsUp => s.tickets = (s.tickets + 1).min(MAX_TICKETS),
+            Action::TicketsDown => s.tickets = s.tickets.saturating_sub(1).max(1),
             Action::Theme(theme) => s.theme = theme,
             Action::Accent(accent) => s.accent = accent,
             _ => unreachable!("只有設定操作會進入此處"),
@@ -267,17 +299,27 @@ impl Runtime {
                 m = self.model();
                 continue;
             }
-            if !m.blocked
-                && (m.manual
-                    || schedule::next(now, &m.settings, &m.history, catch_up)
-                        .is_some_and(|t| t <= now))
-            {
+            let mut sites = std::mem::take(&mut m.queued);
+            if !m.blocked {
+                for site in m.due(now, catch_up) {
+                    if !sites.contains(&site) {
+                        sites.push(site);
+                    }
+                }
+            } else {
+                sites.clear();
+            }
+            if !sites.is_empty() {
                 m.busy = true;
-                m.manual = false;
                 m.revision += 1;
                 drop(m);
-                self.execute(&Client::live());
+                let client = Client::live();
+                for site in sites {
+                    self.execute(&client, site);
+                }
                 m = self.model();
+                m.busy = false;
+                m.revision += 1;
                 continue;
             }
             if m.check_update
@@ -403,37 +445,48 @@ impl Runtime {
         if result.is_ok() {
             m.notice.clear();
             // 重新綁定後今天可以再跑，不受先前「需要重新綁定」的停止重試影響。
-            m.history.binding_day = None;
+            for task in m.history.tasks.values_mut() {
+                task.binding_day = None;
+            }
             if let Err(e) = storage::save(&self.paths.state, &m.history) {
                 m.notice = format!("儲存狀態失敗：{e:#}");
             }
-            m.manual = true;
+            m.queue_enabled();
         } else {
             m.notice = message;
         }
         m.revision += 1;
     }
-    fn execute(&self, client: &Client) {
-        self.line("開始每日執行");
-        let run = daily::run_once(client, &self.store, &mut |s| self.line(s));
+    fn execute(&self, client: &Client, site: Site) {
+        let name = short_name(site);
+        self.line(&format!("{name}：開始執行"));
+        let tickets = self.model().settings.tickets;
+        let run = daily::run_once(
+            client,
+            &self.store,
+            Selection::Only(site),
+            tickets,
+            &mut |s| self.line(s),
+        );
         let (kind, message) = match run.outcome {
             Outcome::Done => (ResultKind::Done, "今日已完成".into()),
             Outcome::Failed(e) => (ResultKind::Failed, format!("失敗：{e}")),
             Outcome::NeedsBinding(e) => (ResultKind::NeedsBinding, format!("需要重新綁定：{e}")),
         };
-        self.line(&message);
+        self.line(&format!("{name}：{message}"));
         let account = account(&self.store);
         let mut m = self.model();
         let day = run.started_at.date_naive();
+        let task = m.history.tasks.entry(site).or_default();
         match kind {
-            ResultKind::Done => m.history.success_day = Some(day),
-            ResultKind::NeedsBinding => m.history.binding_day = Some(day),
+            ResultKind::Done => task.success_day = Some(day),
+            ResultKind::NeedsBinding => task.binding_day = Some(day),
             ResultKind::Failed => {}
         }
         if let Some(report) = &run.report {
-            m.history.today = summary::from_report(report);
+            task.summary = summary::from_report(report);
         }
-        m.history.last = Some(Attempt {
+        task.last = Some(Attempt {
             started: run.started_at,
             ended: client.now(),
             kind,
@@ -444,56 +497,160 @@ impl Runtime {
             m.notice = format!("儲存狀態失敗，排程已停止：{e:#}");
         }
         m.account = account;
-        m.busy = false;
         m.revision += 1;
     }
 }
 
 impl Model {
+    /// 把所有啟用且開放中的活動排入手動執行。
+    fn queue_enabled(&mut self) {
+        let now = SystemClock.now();
+        for task in &self.settings.tasks {
+            if task.enabled
+                && task.site.window_state(now) == WindowState::Active
+                && !self.queued.contains(&task.site)
+            {
+                self.queued.push(task.site);
+            }
+        }
+    }
+    /// 排程時間已到的活動。
+    fn due(&self, now: DateTime<FixedOffset>, catch_up: bool) -> Vec<Site> {
+        self.settings
+            .tasks
+            .iter()
+            .filter(|task| self.next(task, now, catch_up).is_some_and(|t| t <= now))
+            .map(|task| task.site)
+            .collect()
+    }
+    fn next(
+        &self,
+        task: &Task,
+        now: DateTime<FixedOffset>,
+        catch_up: bool,
+    ) -> Option<DateTime<FixedOffset>> {
+        if task.site.window_state(now) != WindowState::Active {
+            return None;
+        }
+        let history = self.history.task(task.site);
+        schedule::next(now, task, self.settings.paused, history, catch_up)
+    }
+    fn running(&self) -> bool {
+        self.busy || self.bind || !self.queued.is_empty()
+    }
+    /// 所有活動中最早的下次執行時間。
     pub fn next_label(&self) -> String {
         if self.blocked {
             return "狀態檔錯誤，排程已停止".into();
         }
-        if self.busy || self.manual {
+        if self.running() {
             return "執行中".into();
         }
-        schedule::next(SystemClock.now(), &self.settings, &self.history, false)
+        let now = SystemClock.now();
+        self.settings
+            .tasks
+            .iter()
+            .filter_map(|task| self.next(task, now, false))
+            .min()
             .map(|t| t.format("%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "已暫停".into())
     }
+    /// 最近一次執行的時間與結果。
     pub fn result(&self) -> String {
         self.history
-            .last
-            .as_ref()
-            .map(|a| format!("{}　{}", a.started.format("%m-%d %H:%M"), a.message))
+            .tasks
+            .iter()
+            .filter_map(|(site, task)| task.last.as_ref().map(|a| (*site, a)))
+            .max_by_key(|(_, a)| a.started)
+            .map(|(site, a)| {
+                format!(
+                    "{}　{}：{}",
+                    a.started.format("%m-%d %H:%M"),
+                    short_name(site),
+                    a.message
+                )
+            })
             .unwrap_or_else(|| "尚無執行紀錄".into())
     }
-    /// 首頁與側邊欄顯示的整體狀態。
-    pub fn status(&self) -> (&'static str, Tone) {
-        if self.blocked {
-            return ("狀態檔錯誤", Tone::Warn);
+    fn today() -> chrono::NaiveDate {
+        SystemClock.now().with_timezone(&taipei()).date_naive()
+    }
+    /// 單一活動今天的狀態。
+    pub fn task_state(&self, task: &Task) -> (String, Tone) {
+        let now = SystemClock.now();
+        match task.site.window_state(now) {
+            WindowState::NotStarted => return ("尚未開始".into(), Tone::Neutral),
+            WindowState::Expired => return ("活動已結束".into(), Tone::Neutral),
+            WindowState::Active => {}
         }
-        if self.busy || self.manual || self.bind {
-            return ("執行中", Tone::Neutral);
-        }
-        let today = SystemClock.now().with_timezone(&taipei()).date_naive();
-        match &self.history.last {
-            _ if self.account.sites.iter().all(|(_, saved)| !saved) => ("尚未綁定", Tone::Warn),
-            Some(last) if last.started.with_timezone(&taipei()).date_naive() == today => {
-                match last.kind {
-                    ResultKind::Done => ("今日已完成", Tone::Good),
-                    ResultKind::NeedsBinding => ("需要重新綁定", Tone::Warn),
-                    ResultKind::Failed => ("執行失敗，稍後重試", Tone::Warn),
-                }
-            }
-            _ if self.settings.paused => ("排程已暫停", Tone::Neutral),
-            _ => ("等待今日執行", Tone::Neutral),
+        let today = Self::today();
+        let history = self.history.task(task.site);
+        let failed_today = history.last.as_ref().is_some_and(|last| {
+            last.kind == ResultKind::Failed
+                && last.started.with_timezone(&taipei()).date_naive() == today
+        });
+        if self.queued.contains(&task.site) {
+            ("等待執行".into(), Tone::Neutral)
+        } else if history.success_day == Some(today) {
+            ("今日已完成".into(), Tone::Good)
+        } else if history.binding_day == Some(today) {
+            ("需要重新綁定".into(), Tone::Warn)
+        } else if failed_today {
+            ("失敗，稍後重試".into(), Tone::Warn)
+        } else if !task.enabled {
+            ("已停用".into(), Tone::Neutral)
+        } else if self.settings.paused {
+            ("排程已暫停".into(), Tone::Neutral)
+        } else {
+            (format!("等待 {}", task.time.format("%H:%M")), Tone::Neutral)
         }
     }
-    /// 今日摘要是否屬於今天。
-    pub fn summary_is_today(&self) -> bool {
-        let today = SystemClock.now().with_timezone(&taipei()).date_naive();
-        self.history.success_day == Some(today)
+    /// 單一活動今天完成時的領取摘要；今天還沒完成時為空。
+    pub fn task_summary(&self, site: Site) -> &[Summary] {
+        let history = self.history.task(site);
+        if history.success_day == Some(Self::today()) {
+            &history.summary
+        } else {
+            &[]
+        }
+    }
+    /// 首頁與側邊欄顯示的整體狀態。
+    pub fn status(&self) -> (String, Tone) {
+        if self.blocked {
+            return ("狀態檔錯誤".into(), Tone::Warn);
+        }
+        if self.running() {
+            return ("執行中".into(), Tone::Neutral);
+        }
+        if self.account.sites.iter().all(|(_, saved)| !saved) {
+            return ("尚未綁定".into(), Tone::Warn);
+        }
+        let now = SystemClock.now();
+        let states: Vec<_> = self
+            .settings
+            .tasks
+            .iter()
+            .filter(|t| t.enabled && t.site.window_state(now) == WindowState::Active)
+            .map(|t| self.task_state(t))
+            .collect();
+        let done = states
+            .iter()
+            .filter(|(_, tone)| *tone == Tone::Good)
+            .count();
+        if let Some((label, _)) = states.iter().find(|(_, tone)| *tone == Tone::Warn) {
+            return (label.clone(), Tone::Warn);
+        }
+        if states.is_empty() {
+            ("沒有啟用的任務".into(), Tone::Neutral)
+        } else if done == states.len() {
+            ("今日已完成".into(), Tone::Good)
+        } else if self.settings.paused {
+            ("排程已暫停".into(), Tone::Neutral)
+        } else if done > 0 {
+            (format!("今日完成 {done}/{}", states.len()), Tone::Neutral)
+        } else {
+            ("等待今日執行".into(), Tone::Neutral)
+        }
     }
 }
 
@@ -527,11 +684,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("測試目錄");
         let runtime = isolated(dir.path());
         let client = Client::new(Arc::new(Offline), Arc::new(SystemClock));
-        runtime.execute(&client);
+        runtime.execute(&client, Site::Vip);
         let history: History = storage::read(&runtime.paths.state).expect("狀態應可重新載入");
-        let last = history.last.as_ref().expect("應有執行紀錄");
+        let task = history.task(Site::Vip);
+        let last = task.last.as_ref().expect("應有執行紀錄");
         assert!(last.kind == ResultKind::NeedsBinding);
-        assert_eq!(history.binding_day, Some(last.started.date_naive()));
+        assert_eq!(task.binding_day, Some(last.started.date_naive()));
+        assert!(
+            history.task(Site::Official).last.is_none(),
+            "其他活動不受影響"
+        );
         assert!(
             storage::tail(&runtime.paths.log, LOG_LINES)
                 .expect("執行紀錄")
@@ -541,20 +703,34 @@ mod tests {
         assert_eq!(runtime.model().status().0, "尚未綁定");
     }
     #[test]
-    fn time_steps_wrap_and_theme_choices_persist() {
+    fn each_site_keeps_its_own_time_and_switch() {
         let dir = tempfile::tempdir().expect("測試目錄");
         let runtime = isolated(dir.path());
-        runtime.act(Action::HourDown);
-        runtime.act(Action::MinuteDown);
-        runtime.act(Action::MinuteDown);
+        runtime.act(Action::HourDown(Site::Vip));
+        runtime.act(Action::MinuteDown(Site::Vip));
+        runtime.act(Action::MinuteDown(Site::Vip));
+        runtime.act(Action::MinuteUp(Site::Official));
+        runtime.act(Action::Toggle(Site::Anniversary2026));
         runtime.act(Action::Theme(ThemeMode::Dark));
         runtime.act(Action::Accent(Accent::Crimson));
         let saved: Settings = storage::read(&runtime.paths.config).expect("設定應已保存");
-        assert_eq!(saved.time.format("%H:%M").to_string(), "23:00");
+        let times: Vec<_> = saved
+            .tasks
+            .iter()
+            .map(|t| (t.time.format("%H:%M").to_string(), t.enabled))
+            .collect();
+        assert_eq!(
+            times,
+            [
+                ("23:00".to_owned(), true),
+                ("00:15".to_owned(), true),
+                ("00:10".to_owned(), false)
+            ]
+        );
         assert_eq!(
             (saved.theme, saved.accent),
             (ThemeMode::Dark, Accent::Crimson)
         );
-        assert_eq!(runtime.model().settings.time.hour(), 23);
+        assert_eq!(runtime.model().settings.tasks[0].time.hour(), 23);
     }
 }

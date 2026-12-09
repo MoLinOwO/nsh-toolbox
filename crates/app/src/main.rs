@@ -27,6 +27,15 @@ fn main() -> anyhow::Result<()> {
         }
     };
     updater::cleanup_old();
+    if wait {
+        // 舊版程序可能還在結束中、仍占用 .old 檔；稍後再清一次。
+        std::thread::spawn(|| {
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(500));
+                updater::cleanup_old();
+            }
+        });
+    }
     match runtime::Runtime::load(paths) {
         Ok(runtime) => ui::run(runtime),
         Err(error) => {

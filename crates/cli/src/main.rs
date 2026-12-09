@@ -100,14 +100,21 @@ enum Command {
         #[arg(long)]
         browser: bool,
     },
-    /// 查詢簽到、獎勵與每日抽獎；加 --claim 才實際簽到、領獎並投入 5 張已有抽獎券。
+    /// 查詢簽到、獎勵與每日抽獎；加 --claim 才實際簽到、領獎並投入已有的抽獎券（預設 5 張）。
     Benefits {
         target: Target,
         #[arg(long)]
         claim: bool,
+        /// 每日抽獎投入張數（1～5）。
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=5))]
+        tickets: u64,
     },
     /// 每日排程用：重新簽發失效的登入，再對所有已設定站點簽到、領獎與投入抽獎。
-    Daily,
+    Daily {
+        /// 每日抽獎投入張數（1～5）。
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=5))]
+        tickets: u64,
+    },
 }
 
 struct Context {
@@ -137,8 +144,12 @@ fn main() -> ExitCode {
         Command::List => list(&context),
         Command::Restore { site, browser } => restore(&context, site.into(), browser),
         Command::Logout { site, browser } => logout(&context, site.into(), browser),
-        Command::Benefits { target, claim } => run_benefits(&context, target, claim),
-        Command::Daily => run_daily(&context),
+        Command::Benefits {
+            target,
+            claim,
+            tickets,
+        } => run_benefits(&context, target, claim, tickets),
+        Command::Daily { tickets } => run_daily(&context, tickets),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -403,7 +414,7 @@ fn logout(context: &Context, site: Site, with_browser: bool) -> CmdResult {
     Ok(0)
 }
 
-fn run_benefits(context: &Context, target: Target, claim: bool) -> CmdResult {
+fn run_benefits(context: &Context, target: Target, claim: bool, tickets: u64) -> CmdResult {
     let store = Store::load(&context.store_path)?;
     let selection = match target {
         Target::All => Selection::All,
@@ -412,12 +423,25 @@ fn run_benefits(context: &Context, target: Target, claim: bool) -> CmdResult {
         Target::Anniversary2026 => Selection::Only(Site::Anniversary2026),
     };
     let mode = if claim { Mode::Claim } else { Mode::Query };
-    benefits::run(&context.client, &store, selection, mode, &mut print_line)?;
+    benefits::run_with_tickets(
+        &context.client,
+        &store,
+        selection,
+        mode,
+        tickets,
+        &mut print_line,
+    )?;
     Ok(0)
 }
 
-fn run_daily(context: &Context) -> CmdResult {
-    let run = daily::run_once(&context.client, &context.store_path, &mut print_line);
+fn run_daily(context: &Context, tickets: u64) -> CmdResult {
+    let run = daily::run_once(
+        &context.client,
+        &context.store_path,
+        Selection::All,
+        tickets,
+        &mut print_line,
+    );
     match run.outcome {
         Outcome::Done => {
             println!("每日流程完成。");

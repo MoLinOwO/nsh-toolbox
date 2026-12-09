@@ -450,6 +450,22 @@ pub fn run(
     mode: Mode,
     out: &mut dyn FnMut(&str),
 ) -> Result<RunReport> {
+    run_with_tickets(client, store, selection, mode, lottery::MAX_TICKETS, out)
+}
+
+/// 同 [`run`]，但二週年每日抽獎投入 `tickets` 張（1～5）。
+///
+/// # Errors
+///
+/// 同 [`run`]；`tickets` 不在 1～5 時也會停止。
+pub fn run_with_tickets(
+    client: &Client,
+    store: &Store,
+    selection: Selection,
+    mode: Mode,
+    tickets: u64,
+    out: &mut dyn FnMut(&str),
+) -> Result<RunReport> {
     let sites: &[Site] = match &selection {
         Selection::All => &Site::ALL,
         Selection::Only(site) => std::slice::from_ref(site),
@@ -502,7 +518,7 @@ pub fn run(
         verify_identity(client, site, session)?;
         let items = benefit_items(client, site, session)?;
         let plan = (site == Site::Anniversary2026)
-            .then(|| lottery::preflight(client, session))
+            .then(|| lottery::preflight(client, session, tickets))
             .transpose()?;
         prepared.push((site, session, items, plan));
     }
@@ -526,7 +542,7 @@ pub fn run(
             out(&format!("  {}：{}", item.label, item.status));
         }
         let lottery = plan
-            .map(|plan| lottery::execute(client, session, mode, plan))
+            .map(|plan| lottery::execute(client, session, mode, tickets, plan))
             .transpose()?;
         if let Some(status) = lottery {
             out(&format!("  每日抽獎：{status}"));
@@ -973,7 +989,10 @@ mod tests {
             } else {
                 let result = result.expect("領獎增加餘額後應完成投入");
                 assert_eq!(result.sites[2].items[0].status, ItemStatus::Claimed);
-                assert_eq!(result.sites[2].lottery, Some(lottery::Status::Confirmed));
+                assert_eq!(
+                    result.sites[2].lottery,
+                    Some(lottery::Status::Confirmed { tickets: 5 })
+                );
                 let calls = mock.calls();
                 let sequence = calls
                     .iter()

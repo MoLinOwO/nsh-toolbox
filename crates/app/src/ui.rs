@@ -1,6 +1,6 @@
 //! 主視窗：左側導覽（總覽／紀錄／設定）、可自訂主題，以及原生系統匣選單。
 use crate::{
-    runtime::{Action, Model, Runtime, UpdateState},
+    runtime::{Action, Model, Runtime, UpdateState, short_name},
     summary::Tone,
     theme::{Accent, Palette, ThemeMode},
     updater,
@@ -11,6 +11,7 @@ use gpui_kit::{
     SharedString, Stateful, Subscription, TitlebarOptions, Toggled, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, size,
 };
+use nsh_benefits_core::{Site, WindowState};
 use std::{sync::Arc, time::Duration};
 use tray_icon::{
     Icon, TrayIconBuilder,
@@ -100,12 +101,13 @@ fn card(p: &Palette, title: &'static str) -> Div {
 fn button(
     runtime: &Arc<Runtime>,
     p: &Palette,
-    id: &'static str,
+    id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     action: Action,
     primary: bool,
     enabled: bool,
 ) -> Stateful<Div> {
+    let id = id.into();
     let label = label.into();
     let (fg, bg) = if primary {
         (p.on_accent, p.accent)
@@ -113,7 +115,7 @@ fn button(
         (p.accent, p.accent_soft)
     };
     let el = div()
-        .id(id)
+        .id(id.clone())
         .role(Role::Button)
         .aria_label(label.clone())
         .accessibility_id(id)
@@ -144,12 +146,13 @@ fn button(
 fn switch(
     runtime: &Arc<Runtime>,
     p: &Palette,
-    id: &'static str,
+    id: impl Into<SharedString>,
     label: &'static str,
     hint: &'static str,
     on: bool,
     action: Action,
 ) -> Stateful<Div> {
+    let id = id.into();
     let runtime = runtime.clone();
     let (track, knob) = if on {
         (p.accent, p.on_accent)
@@ -159,7 +162,7 @@ fn switch(
     let focus = p.accent;
     let hover = p.hover;
     div()
-        .id(id)
+        .id(id.clone())
         .role(Role::Switch)
         .aria_label(label)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
@@ -204,19 +207,20 @@ fn switch(
 fn stepper(
     runtime: &Arc<Runtime>,
     p: &Palette,
+    site: &'static str,
     name: &'static str,
     value: String,
-    ids: [&'static str; 2],
+    key: &str,
     actions: [Action; 2],
 ) -> Div {
-    let small = |id: &'static str, sign: &'static str, action: Action| {
+    let small = |id: SharedString, sign: &'static str, action: Action| {
         let runtime = runtime.clone();
         let focus = p.accent;
         div()
-            .id(id)
+            .id(id.clone())
             .role(Role::Button)
             .aria_label(format!(
-                "{name}{}",
+                "{site}{name}{}",
                 if sign == "−" { "減少" } else { "增加" }
             ))
             .accessibility_id(id)
@@ -241,8 +245,14 @@ fn stepper(
         .flex()
         .items_center()
         .gap_2()
-        .child(div().text_xs().text_color(p.muted).w(px(28.)).child(name))
-        .child(small(ids[0], "−", actions[0]))
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.muted)
+                .min_w(px(28.))
+                .child(name),
+        )
+        .child(small(format!("{key}-down").into(), "−", actions[0]))
         .child(
             div()
                 .w(px(44.))
@@ -252,7 +262,7 @@ fn stepper(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(value),
         )
-        .child(small(ids[1], "+", actions[1]))
+        .child(small(format!("{key}-up").into(), "+", actions[1]))
 }
 
 fn update_text(state: &UpdateState) -> String {
@@ -530,42 +540,61 @@ impl Dashboard {
                 d.child(div().text_sm().text_color(p.warn).child(e))
             });
 
-        let rows = if m.summary_is_today() {
-            m.history.today.clone()
-        } else {
-            Vec::new()
-        };
-        let today = card(p, "今日進度").map(|d| {
-            if rows.is_empty() {
-                d.child(
-                    div()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child("今天還沒有完成的執行紀錄"),
-                )
-            } else {
-                d.children(rows.into_iter().map(|row| {
+        let now = chrono::Utc::now().fixed_offset();
+        let today = card(p, "今日任務").children(m.settings.tasks.iter().map(|task| {
+            let site = task.site;
+            let name = short_name(site);
+            let (label, state_tone) = m.task_state(task);
+            let (fg, bg) = tone(p, state_tone);
+            let open = site.window_state(now) == WindowState::Active;
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pt_3()
+                .border_t_1()
+                .border_color(p.border)
+                .child(
                     div()
                         .flex()
-                        .items_start()
-                        .gap_3()
-                        .child(div().pt(px(7.)).child(dot(tone(p, row.tone).0)))
+                        .items_center()
+                        .gap_2()
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(row.title),
-                                )
-                                .child(div().text_xs().text_color(p.muted).child(row.detail)),
+                                .flex_1()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(name),
                         )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(task.time.format("%H:%M").to_string()),
+                        )
+                        .child(chip(label, fg, bg))
+                        .child(
+                            button(
+                                r,
+                                p,
+                                format!("run-{}", site.key()),
+                                "執行",
+                                Action::RunSite(site),
+                                false,
+                                open && !m.busy,
+                            )
+                            .aria_label(format!("立即執行{name}")),
+                        ),
+                )
+                .children(m.task_summary(site).iter().map(|row| {
+                    let text = if row.title == name {
+                        row.detail.clone()
+                    } else {
+                        format!("{}：{}", row.title, row.detail)
+                    };
+                    div().text_xs().text_color(p.muted).child(text)
                 }))
-            }
-        });
+        }));
 
         div()
             .flex()
@@ -628,47 +657,92 @@ impl Dashboard {
         let r = &self.runtime;
         let s = &m.settings;
         let schedule = card(p, "排程")
-            .child(div().text_sm().child("每日執行時間（台北時間）"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_6()
-                    .child(stepper(
-                        r,
-                        p,
-                        "時",
-                        s.time.format("%H").to_string(),
-                        ["hour-down", "hour-up"],
-                        [Action::HourDown, Action::HourUp],
-                    ))
-                    .child(stepper(
-                        r,
-                        p,
-                        "分",
-                        s.time.format("%M").to_string(),
-                        ["minute-down", "minute-up"],
-                        [Action::MinuteDown, Action::MinuteUp],
-                    )),
-            )
             .child(switch(
                 r,
                 p,
                 "schedule",
                 "啟用每日排程",
-                "關閉後只在按「立即執行」時執行",
+                "總開關；關閉後只在按「執行」時處理",
                 !s.paused,
                 Action::Pause,
             ))
-            .child(switch(
-                r,
-                p,
-                "autostart",
-                "開機自動啟動",
-                "登入後在系統匣背景執行",
-                s.autostart,
-                Action::Autostart,
-            ));
+            .children(s.tasks.iter().map(|task| {
+                let site = task.site;
+                let name = short_name(site);
+                let key = site.key();
+                let hint = match site {
+                    Site::Vip => "會員中心簽到與福利，每天台北時間",
+                    Site::Official => "週三小確幸簽到，每天台北時間",
+                    Site::Anniversary2026 => "活動獎勵與每日抽獎（張數 1～5），每天台北時間",
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(switch(
+                        r,
+                        p,
+                        format!("task-{key}"),
+                        name,
+                        hint,
+                        task.enabled,
+                        Action::Toggle(site),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_6()
+                            .pl_2()
+                            .child(stepper(
+                                r,
+                                p,
+                                name,
+                                "時",
+                                task.time.format("%H").to_string(),
+                                &format!("{key}-hour"),
+                                [Action::HourDown(site), Action::HourUp(site)],
+                            ))
+                            .child(stepper(
+                                r,
+                                p,
+                                name,
+                                "分",
+                                task.time.format("%M").to_string(),
+                                &format!("{key}-minute"),
+                                [Action::MinuteDown(site), Action::MinuteUp(site)],
+                            ))
+                            .when(site == Site::Anniversary2026, |d| {
+                                d.child(stepper(
+                                    r,
+                                    p,
+                                    name,
+                                    "抽獎張數",
+                                    s.tickets.to_string(),
+                                    "lottery-tickets",
+                                    [Action::TicketsDown, Action::TicketsUp],
+                                ))
+                            }),
+                    )
+            }))
+            .child(
+                div()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(switch(
+                        r,
+                        p,
+                        "autostart",
+                        "開機自動啟動",
+                        "登入後在系統匣背景執行",
+                        s.autostart,
+                        Action::Autostart,
+                    )),
+            );
 
         let modes = ThemeMode::ALL.map(|mode| {
             let selected = s.theme == mode;
@@ -961,7 +1035,7 @@ fn start(runtime: Arc<Runtime>, cx: &mut App) -> Result<()> {
                 });
                 run.set_enabled(!m.busy);
                 let tip = if m.notice.is_empty() {
-                    m.status().0.to_owned()
+                    m.status().0
                 } else {
                     m.notice.clone()
                 };

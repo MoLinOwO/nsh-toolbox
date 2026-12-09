@@ -33,11 +33,17 @@ pub struct DailyRun {
     pub report: Option<RunReport>,
 }
 
-/// 執行一次每日流程。
+/// 對 `selection` 的站點執行一次每日流程。
 ///
-/// 已保存的每個 session 先以唯讀路徑檢查；失效時用仍有效的 roleInfoToken 重新簽發並存檔。
-/// 接著對所有已設定的站點執行 [`benefits::run`]（[`Mode::Claim`]）。
-pub fn run_once(client: &Client, store_path: &Path, out: &mut dyn FnMut(&str)) -> DailyRun {
+/// 選到且已保存的 session 先以唯讀路徑檢查；失效時用仍有效的 roleInfoToken 重新簽發並存檔。
+/// 接著執行 [`benefits::run_with_tickets`]（[`Mode::Claim`]），每日抽獎投入 `tickets` 張。
+pub fn run_once(
+    client: &Client,
+    store_path: &Path,
+    selection: Selection,
+    tickets: u64,
+    out: &mut dyn FnMut(&str),
+) -> DailyRun {
     let started_at = client.now();
     let mut log = Vec::new();
     let (outcome, report) = {
@@ -45,7 +51,7 @@ pub fn run_once(client: &Client, store_path: &Path, out: &mut dyn FnMut(&str)) -
             log.push(line.to_owned());
             out(line);
         };
-        match refresh_and_claim(client, store_path, &mut emit) {
+        match refresh_and_claim(client, store_path, selection, tickets, &mut emit) {
             Ok(report) => (Outcome::Done, Some(report)),
             Err(Error::NeedsBinding(message)) => (Outcome::NeedsBinding(message), None),
             Err(error) => (Outcome::Failed(error.to_string()), None),
@@ -62,6 +68,8 @@ pub fn run_once(client: &Client, store_path: &Path, out: &mut dyn FnMut(&str)) -
 fn refresh_and_claim(
     client: &Client,
     store_path: &Path,
+    selection: Selection,
+    tickets: u64,
     out: &mut dyn FnMut(&str),
 ) -> crate::Result<RunReport> {
     let mut store = Store::load(store_path)?;
@@ -69,7 +77,11 @@ fn refresh_and_claim(
         return Err(Error::NeedsBinding("尚未綁定帳號，請先完成綁定".to_owned()));
     }
     let now = client.now();
-    let sites: Vec<_> = store.iter().map(|(site, _)| site).collect();
+    let sites: Vec<_> = store
+        .iter()
+        .map(|(site, _)| site)
+        .filter(|site| selection == Selection::All || selection == Selection::Only(*site))
+        .collect();
     let mut changed = false;
     for site in sites {
         if site.require_active(now).is_err() {
@@ -101,5 +113,5 @@ fn refresh_and_claim(
     if changed {
         store.save(store_path)?;
     }
-    benefits::run(client, &store, Selection::All, Mode::Claim, out)
+    benefits::run_with_tickets(client, &store, selection, Mode::Claim, tickets, out)
 }
