@@ -848,7 +848,7 @@ mod tests {
         runtime.act(Action::Toggle(Job::Anniversary2026));
         runtime.act(Action::Toggle(Job::Discord));
         runtime.act(Action::Theme(ThemeMode::Dark));
-        runtime.act(Action::Accent(Accent::Crimson));
+        runtime.act(Action::Accent(Accent::Xuehe));
         let saved: Settings = storage::read(&runtime.paths.config).expect("設定應已保存");
         let times: Vec<_> = saved
             .tasks
@@ -866,7 +866,7 @@ mod tests {
         );
         assert_eq!(
             (saved.theme, saved.accent),
-            (ThemeMode::Dark, Accent::Crimson)
+            (ThemeMode::Dark, Accent::Xuehe)
         );
         assert_eq!(runtime.model().settings.tasks[0].time.hour(), 23);
     }

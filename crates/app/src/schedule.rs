@@ -201,7 +201,7 @@ impl Default for Settings {
             paused: false,
             autostart: false,
             theme: ThemeMode::System,
-            accent: Accent::Jade,
+            accent: Accent::default(),
             auto_update: true,
             tickets: MAX_TICKETS,
             glass: true,
@@ -393,13 +393,41 @@ mod tests {
         assert_eq!(next(at("10:00"), &task, false, &history, true), tomorrow);
     }
     #[test]
+    fn retired_accents_preserve_other_settings() {
+        for name in [
+            "xuehepuppy",
+            "ruanruan",
+            "jade",
+            "indigo",
+            "crimson",
+            "amber",
+            "wisteria",
+            "ink",
+        ] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "accent": name, "theme": "dark", "glass": false, "time": "08:30", "paused": true
+            }))
+            .expect("舊版設定檔");
+            assert_eq!(
+                (settings.theme, settings.accent),
+                (ThemeMode::Dark, Accent::Suimeng)
+            );
+            assert!(settings.paused && !settings.glass);
+            assert_eq!(settings.tasks[0].time.format("%H:%M").to_string(), "08:30");
+        }
+    }
+
+    #[test]
     fn older_files_migrate_to_one_schedule_per_site() {
         let old: Settings =
             serde_json::from_str(r#"{"time":"08:30","paused":false,"autostart":true}"#)
                 .expect("舊版設定檔");
         assert!(old.autostart && old.auto_update);
         assert_eq!(old.tickets, MAX_TICKETS, "舊設定預設投入 5 張");
-        assert_eq!((old.theme, old.accent), (ThemeMode::System, Accent::Jade));
+        assert_eq!(
+            (old.theme, old.accent),
+            (ThemeMode::System, Accent::Suimeng)
+        );
         assert_eq!(old.tasks.len(), Job::ALL.len());
         assert!(
             old.tasks
@@ -432,10 +460,6 @@ mod tests {
         );
         let clamped: Settings = serde_json::from_str(r#"{"tickets":9}"#).expect("張數超出範圍");
         assert_eq!(clamped.tickets, MAX_TICKETS);
-        let removed: Settings =
-            serde_json::from_str(r#"{"accent":"ruanruan"}"#).expect("已移除的主題不應讀取失敗");
-        assert_eq!(removed.accent, Accent::default());
-
         let day = at("00:00").date_naive();
         let history: History =
             serde_json::from_str(&format!(r#"{{"success_day":"{day}"}}"#)).expect("舊版狀態檔");

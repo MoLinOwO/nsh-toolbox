@@ -1,4 +1,4 @@
-//! 介面主題：淺色、深色或跟隨系統，搭配強調色（基本色、台服流派、特殊主題）與霧化玻璃。
+//! 介面主題：淺色、深色或跟隨系統，搭配台服流派配色與霧化玻璃。
 use gpui_kit::{Image, ImageFormat, Rgba, WindowAppearance, rgb, rgba};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -25,37 +25,11 @@ impl ThemeMode {
     }
 }
 
-/// 強調色分組。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Group {
-    Basic,
-    School,
-    Special,
-}
-
-impl Group {
-    pub const ALL: [Self; 3] = [Self::School, Self::Special, Self::Basic];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Basic => "基本色",
-            Self::School => "流派",
-            Self::Special => "特殊主題",
-        }
-    }
-}
-
-/// 強調色。名稱寫進設定檔，既有的六個基本色名稱不可更改。
+/// 流派配色，名稱寫入設定檔。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Accent {
     #[default]
-    Jade,
-    Indigo,
-    Crimson,
-    Amber,
-    Wisteria,
-    Ink,
     Suimeng,
     Tieyi,
     Xuehe,
@@ -67,7 +41,6 @@ pub(crate) enum Accent {
     Chaoguang,
     Canglan,
     Hongyin,
-    XuehePuppy,
 }
 
 /// 一個強調色的三種顏色。
@@ -89,7 +62,7 @@ const fn tones(dark: u32, light: u32, secondary: u32) -> Tones {
 }
 
 impl Accent {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 11] = [
         Self::Suimeng,
         Self::Tieyi,
         Self::Xuehe,
@@ -101,36 +74,10 @@ impl Accent {
         Self::Chaoguang,
         Self::Canglan,
         Self::Hongyin,
-        Self::XuehePuppy,
-        Self::Jade,
-        Self::Indigo,
-        Self::Crimson,
-        Self::Amber,
-        Self::Wisteria,
-        Self::Ink,
     ];
-
-    pub fn group(self) -> Group {
-        match self {
-            Self::Jade
-            | Self::Indigo
-            | Self::Crimson
-            | Self::Amber
-            | Self::Wisteria
-            | Self::Ink => Group::Basic,
-            Self::XuehePuppy => Group::Special,
-            _ => Group::School,
-        }
-    }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Jade => "青竹",
-            Self::Indigo => "靛藍",
-            Self::Crimson => "朱紅",
-            Self::Amber => "琥珀",
-            Self::Wisteria => "紫藤",
-            Self::Ink => "墨色",
             Self::Suimeng => "碎夢",
             Self::Tieyi => "鐵衣",
             Self::Xuehe => "血河",
@@ -142,18 +89,11 @@ impl Accent {
             Self::Chaoguang => "潮光",
             Self::Canglan => "滄瀾",
             Self::Hongyin => "鴻音",
-            Self::XuehePuppy => "血河小狗",
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
-            Self::Jade => "jade",
-            Self::Indigo => "indigo",
-            Self::Crimson => "crimson",
-            Self::Amber => "amber",
-            Self::Wisteria => "wisteria",
-            Self::Ink => "ink",
             Self::Suimeng => "suimeng",
             Self::Tieyi => "tieyi",
             Self::Xuehe => "xuehe",
@@ -165,19 +105,12 @@ impl Accent {
             Self::Chaoguang => "chaoguang",
             Self::Canglan => "canglan",
             Self::Hongyin => "hongyin",
-            Self::XuehePuppy => "xuehepuppy",
         }
     }
 
     // 流派主色取自台服流派圖標；淺色版與副色為搭配色。
     fn tones(self) -> Tones {
         match self {
-            Self::Jade => tones(0x4cbfaa, 0x1f7a6d, 0x9be0d2),
-            Self::Indigo => tones(0x84a0ec, 0x3456a8, 0xc3d1f6),
-            Self::Crimson => tones(0xec8585, 0xb23a3a, 0xf5c2c2),
-            Self::Amber => tones(0xe6ad4c, 0x9a5f0c, 0xf3d6a5),
-            Self::Wisteria => tones(0xbc9be6, 0x7a4fa3, 0xddcdf2),
-            Self::Ink => tones(0xcfd6da, 0x2f3a40, 0x8a969c),
             Self::Suimeng => tones(0x93e3e5, 0x1f8a8f, 0x3b3f7a),
             Self::Tieyi => tones(0xfcc76d, 0xb7791f, 0x6b4a2b),
             Self::Xuehe => tones(0xfb6d5d, 0xc8352a, 0x8e2430),
@@ -189,13 +122,12 @@ impl Accent {
             Self::Chaoguang => tones(0x7fbfff, 0x2b7bc9, 0x2e5e8c),
             Self::Canglan => tones(0x533fe4, 0x3e2bc4, 0xb9c2f5),
             Self::Hongyin => tones(0xfacb0c, 0xb58a00, 0xb5532a),
-            Self::XuehePuppy => tones(0xe8584f, 0xb8261f, 0xfff4e6),
         }
     }
 
     /// 流派圖標（已去背、置中成 256×256）。
-    fn icon_png(self) -> Option<&'static [u8]> {
-        Some(match self {
+    fn icon_png(self) -> &'static [u8] {
+        match self {
             Self::Suimeng => include_bytes!("../assets/schools/suimeng.png"),
             Self::Tieyi => include_bytes!("../assets/schools/tieyi.png"),
             Self::Xuehe => include_bytes!("../assets/schools/xuehe.png"),
@@ -207,45 +139,21 @@ impl Accent {
             Self::Chaoguang => include_bytes!("../assets/schools/chaoguang.png"),
             Self::Canglan => include_bytes!("../assets/schools/canglan.png"),
             Self::Hongyin => include_bytes!("../assets/schools/hongyin.png"),
-            _ => return None,
-        })
+        }
     }
 
-    /// 流派圖標；基本色與特殊主題沒有。
-    pub fn icon(self) -> Option<Arc<Image>> {
-        static ICONS: OnceLock<Vec<Option<Arc<Image>>>> = OnceLock::new();
-        let index = Self::ALL.iter().position(|a| *a == self)?;
-        ICONS.get_or_init(|| {
-            Self::ALL
-                .iter()
-                .map(|accent| accent.icon_png().map(png))
-                .collect()
-        })[index]
-            .clone()
+    pub fn icon(self) -> Arc<Image> {
+        static ICONS: OnceLock<[Arc<Image>; Accent::ALL.len()]> = OnceLock::new();
+        let icons = ICONS.get_or_init(|| {
+            Self::ALL.map(|accent| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    accent.icon_png().to_vec(),
+                ))
+            })
+        });
+        icons[self as usize].clone()
     }
-}
-
-fn png(bytes: &'static [u8]) -> Arc<Image> {
-    Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
-}
-
-/// 血河小狗主題放在視窗各處的小狗（取自台服官方宣傳圖，已去背）。
-pub(crate) fn puppies() -> &'static [Arc<Image>] {
-    static PUPPIES: OnceLock<Vec<Arc<Image>>> = OnceLock::new();
-    PUPPIES.get_or_init(|| {
-        [
-            include_bytes!("../assets/puppy/sunglasses.png").as_slice(),
-            include_bytes!("../assets/puppy/sword_jump.png"),
-            include_bytes!("../assets/puppy/sword_cape.png"),
-            include_bytes!("../assets/puppy/green_robe.png"),
-            include_bytes!("../assets/puppy/sitting_big.png"),
-            include_bytes!("../assets/puppy/hug.png"),
-            include_bytes!("../assets/puppy/plush.png"),
-        ]
-        .into_iter()
-        .map(png)
-        .collect()
-    })
 }
 
 /// 一次繪製使用的所有顏色。
@@ -301,12 +209,7 @@ impl Palette {
         };
         let tones = accent.tones();
         let accent_hex = if dark { tones.dark } else { tones.light };
-        // 特殊主題的背景帶一點主題色；其他主題只淡淡透出主色。
-        let tint = if accent.group() == Group::Special {
-            0.55
-        } else {
-            0.06
-        };
+        let tint = 0.06;
         let (good, warn) = if dark {
             (0x62c48e, 0xe5a94f)
         } else {
@@ -393,20 +296,20 @@ mod tests {
     fn system_mode_follows_window_appearance() {
         let light = Palette::new(
             ThemeMode::System,
-            Accent::Jade,
+            Accent::Suimeng,
             WindowAppearance::Light,
             false,
         );
         let dark = Palette::new(
             ThemeMode::System,
-            Accent::Jade,
+            Accent::Suimeng,
             WindowAppearance::VibrantDark,
             false,
         );
         assert!(!light.dark && dark.dark);
         let forced = Palette::new(
             ThemeMode::Light,
-            Accent::Jade,
+            Accent::Suimeng,
             WindowAppearance::Dark,
             false,
         );
@@ -414,15 +317,11 @@ mod tests {
     }
 
     #[test]
-    fn settings_names_round_trip_and_old_names_stay() {
+    fn school_settings_round_trip() {
         for accent in Accent::ALL {
             let text = serde_json::to_string(&accent).expect("序列化");
             assert_eq!(text, format!("\"{}\"", accent.key()));
             assert_eq!(serde_json::from_str::<Accent>(&text).ok(), Some(accent));
-        }
-        // 0.3 以前的設定檔使用這些名稱。
-        for old in ["jade", "indigo", "crimson", "amber", "wisteria", "ink"] {
-            assert!(serde_json::from_str::<Accent>(&format!("\"{old}\"")).is_ok());
         }
         assert_eq!(
             serde_json::to_string(&ThemeMode::System).ok().as_deref(),
@@ -431,19 +330,11 @@ mod tests {
     }
 
     #[test]
-    fn groups_and_glass() {
-        let schools = Accent::ALL
-            .iter()
-            .filter(|a| a.group() == Group::School)
-            .count();
-        assert_eq!(schools, 11);
-        assert!(
-            Accent::ALL
-                .iter()
-                .filter(|a| a.group() == Group::School)
-                .all(|a| a.icon().is_some())
-        );
-        assert_eq!(puppies().len(), 7);
+    fn school_icons_and_glass() {
+        for (index, accent) in Accent::ALL.into_iter().enumerate() {
+            assert_eq!(accent as usize, index);
+            assert!(accent.icon_png().starts_with(b"\x89PNG"));
+        }
         let opaque = Palette::new(
             ThemeMode::Light,
             Accent::Suwen,

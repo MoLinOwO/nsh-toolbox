@@ -4,7 +4,7 @@ use crate::{
     runtime::{Action, Model, Runtime, UpdateState},
     schedule::Job,
     summary::Tone,
-    theme::{Accent, Group, Palette, ThemeMode, puppies},
+    theme::{Accent, Palette, ThemeMode},
     updater,
 };
 use anyhow::Result;
@@ -59,19 +59,7 @@ struct Dashboard {
     copied: Option<String>,
     /// 已套用到視窗的霧化玻璃設定；設定改變時才重新套用。
     glass: Option<bool>,
-    /// 血河小狗主題這次開啟要用哪幾隻小狗。
-    puppy_seed: usize,
     _appearance: Subscription,
-}
-
-impl Dashboard {
-    /// 血河小狗主題時，第 `slot` 個位置的小狗；同一次開啟的各位置不會重複。
-    fn puppy(&self, accent: Accent, slot: usize) -> Option<Arc<gpui_kit::Image>> {
-        let list = puppies();
-        // 7 隻小狗、間隔 3：前 7 個位置都不同。
-        (accent == Accent::XuehePuppy)
-            .then(|| list[(self.puppy_seed + slot * 3) % list.len()].clone())
-    }
 }
 
 fn tone(p: &Palette, tone: Tone) -> (Rgba, Rgba) {
@@ -384,18 +372,8 @@ impl Dashboard {
                             .items_center()
                             .justify_center()
                             .rounded_lg()
-                            .text_color(p.on_accent)
-                            .font_weight(FontWeight::BOLD)
-                            .map(|d| match m.settings.accent.icon() {
-                                Some(icon) => d.bg(p.accent_soft).child(img(icon).size(px(24.))),
-                                None => d
-                                    .bg(linear_gradient(
-                                        135.,
-                                        linear_color_stop(p.accent, 0.),
-                                        linear_color_stop(p.secondary, 1.),
-                                    ))
-                                    .child("逆"),
-                            }),
+                            .bg(p.accent_soft)
+                            .child(img(m.settings.accent.icon()).size(px(24.))),
                     )
                     .child(
                         div()
@@ -412,15 +390,6 @@ impl Dashboard {
             )
             .children(nav)
             .child(div().flex_1())
-            .when_some(self.puppy(m.settings.accent, 1), |d, dog| {
-                d.child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .pb_2()
-                        .child(img(dog).size(px(120.))),
-                )
-            })
             .child(
                 div()
                     .flex()
@@ -609,26 +578,21 @@ impl Dashboard {
                 linear_color_stop(
                     Rgba {
                         a: 0.04,
-                        ..p.accent
+                        ..p.secondary
                     },
                     1.,
                 ),
             ))
             .border_1()
             .border_color(p.border)
-            .when_some(m.settings.accent.icon(), |d, icon| {
-                d.child(
-                    img(icon)
-                        .absolute()
-                        .top_4()
-                        .right_5()
-                        .size(px(96.))
-                        .opacity(0.18),
-                )
-            })
-            .when_some(self.puppy(m.settings.accent, 0), |d, dog| {
-                d.child(img(dog).absolute().bottom_2().right_4().size(px(140.)))
-            })
+            .child(
+                img(m.settings.accent.icon())
+                    .absolute()
+                    .top_4()
+                    .right_5()
+                    .size(px(96.))
+                    .opacity(0.18),
+            )
             .child(
                 div()
                     .flex()
@@ -844,12 +808,7 @@ impl Dashboard {
                             .flex()
                             .flex_col()
                             .gap_4()
-                            .child(today)
-                            .when_some(self.puppy(m.settings.accent, 2), |d, dog| {
-                                d.child(
-                                    div().flex().justify_center().child(img(dog).size(px(170.))),
-                                )
-                            }),
+                            .child(today),
                     )
                     .child(
                         div()
@@ -1064,6 +1023,11 @@ impl Dashboard {
                         .rounded_full()
                         .border_2()
                         .border_color(if selected { p.text } else { p.border })
+                        .bg(linear_gradient(
+                            135.,
+                            linear_color_stop(p.swatch(accent), 0.),
+                            linear_color_stop(Palette::swatch_secondary(accent), 1.),
+                        ))
                         .p(px(3.))
                         .child(
                             div()
@@ -1072,16 +1036,8 @@ impl Dashboard {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .map(|d| match accent.icon() {
-                                    Some(icon) => d
-                                        .bg(if p.dark { p.neutral_soft } else { p.surface })
-                                        .child(img(icon).size(px(24.))),
-                                    None => d.bg(linear_gradient(
-                                        135.,
-                                        linear_color_stop(p.swatch(accent), 0.),
-                                        linear_color_stop(Palette::swatch_secondary(accent), 1.),
-                                    )),
-                                }),
+                                .bg(if p.dark { p.neutral_soft } else { p.surface })
+                                .child(img(accent.icon()).size(px(24.))),
                         ),
                 )
                 .child(
@@ -1091,21 +1047,6 @@ impl Dashboard {
                         .child(accent.label()),
                 )
         };
-        let groups = Group::ALL.map(|group| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().text_xs().text_color(p.muted).child(group.label()))
-                .child(
-                    div().flex().flex_wrap().gap_1().children(
-                        Accent::ALL
-                            .into_iter()
-                            .filter(|accent| accent.group() == group)
-                            .map(swatch),
-                    ),
-                )
-        });
         let appearance = card(p, "外觀")
             .child(switch(
                 r,
@@ -1127,8 +1068,14 @@ impl Dashboard {
                     .max_w(px(360.))
                     .children(modes),
             )
-            .child(div().text_sm().child("主題"))
-            .children(groups);
+            .child(div().text_sm().child("流派主題"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(Accent::ALL.map(swatch)),
+            );
 
         let working = matches!(m.update, UpdateState::Checking | UpdateState::Installing(_));
         let update = card(p, "更新")
@@ -1242,18 +1189,9 @@ impl Render for Dashboard {
                             .p_6()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(self.page.label()),
-                                    )
-                                    .when_some(self.puppy(m.settings.accent, 3), |d, dog| {
-                                        d.child(img(dog).size(px(56.)))
-                                    }),
+                                    .text_xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.page.label()),
                             )
                             .child(page),
                     ),
@@ -1287,9 +1225,6 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
                 page: Page::Overview,
                 copied: None,
                 glass: None,
-                puppy_seed: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |t| t.subsec_nanos() as usize),
                 _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             })
         },
