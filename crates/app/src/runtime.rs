@@ -621,6 +621,16 @@ impl Runtime {
 }
 
 impl Model {
+    /// 顯示用的任務順序：可執行的依時間由早到晚，停用或活動已結束的排最後。
+    pub fn ordered_tasks(&self) -> Vec<&Task> {
+        let now = SystemClock.now();
+        let mut tasks: Vec<_> = self.settings.tasks.iter().collect();
+        tasks.sort_by_key(|task| {
+            let idle = !task.enabled || task.job.window_state(now) != WindowState::Active;
+            (idle, task.time, task.job)
+        });
+        tasks
+    }
     /// 把符合條件、已啟用且開放中的任務排入手動執行。
     fn queue_enabled(&mut self, wanted: impl Fn(Job) -> bool) {
         let now = SystemClock.now();
@@ -856,5 +866,21 @@ mod tests {
             (ThemeMode::Dark, Accent::Crimson)
         );
         assert_eq!(runtime.model().settings.tasks[0].time.hour(), 23);
+    }
+    #[test]
+    fn tasks_show_by_time_with_disabled_last() {
+        let dir = tempfile::tempdir().expect("測試目錄");
+        let runtime = isolated(dir.path());
+        runtime.act(Action::HourUp(Job::Vip));
+        runtime.act(Action::MinuteDown(Job::Official));
+        let m = runtime.model();
+        // 二週年活動結束後會排到最後，只比較其他任務的相對順序。
+        let order: Vec<_> = m
+            .ordered_tasks()
+            .iter()
+            .map(|t| t.job)
+            .filter(|&job| job != Job::Anniversary2026)
+            .collect();
+        assert_eq!(order, [Job::Official, Job::Vip, Job::Discord]);
     }
 }

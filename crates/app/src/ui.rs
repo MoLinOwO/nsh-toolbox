@@ -424,10 +424,10 @@ impl Dashboard {
             )
     }
 
-    /// 粉專兌換碼與儲值中心。
+    /// 粉專兌換碼：上半部是目前狀態，下半部是說明與重新整理。
     fn code_card(&self, m: &Model, p: &Palette, cx: &mut Context<Self>) -> Div {
         let now = chrono::Utc::now().fixed_offset();
-        let body = match &m.history.code {
+        let status = match &m.history.code {
             Some(code) if code.is_valid(now) => {
                 let value = code.code.clone();
                 let copied = self.copied.as_deref() == Some(value.as_str());
@@ -438,7 +438,6 @@ impl Dashboard {
                 } else {
                     format!("剩 {} 分鐘", left.num_minutes().max(1))
                 };
-                let expiry = format!("可用到 {}（{left}）", code.last_minute());
                 div()
                     .flex()
                     .flex_col()
@@ -450,7 +449,12 @@ impl Dashboard {
                             .font_family("Consolas")
                             .child(value.clone()),
                     )
-                    .child(div().text_sm().text_color(p.muted).child(expiry))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(p.good)
+                            .child(format!("可用到 {}（{left}）", code.last_minute())),
+                    )
                     .child(
                         div()
                             .flex()
@@ -483,58 +487,69 @@ impl Dashboard {
                                 d.child(div().text_sm().text_color(p.good).child("已複製"))
                             }),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child("遊戲內：右上角選單 → 設定 → 兌換獎勵"),
-                    )
             }
-            Some(code) => div().text_sm().text_color(p.muted).child(format!(
-                "{} 已在 {} 過期；新的兌換碼每週三中午在〈週三小確幸〉公布，當天 23:59 前有效",
-                code.code,
-                code.last_minute()
-            )),
-            None => div()
-                .text_sm()
-                .text_color(p.muted)
-                .child("還沒讀到兌換碼；每週三 12:00 起會自動偵測官方粉專"),
+            Some(code) => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_family("Consolas")
+                        .text_color(p.muted)
+                        .child(code.code.clone()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.warn)
+                        .child(format!("已於 {} 過期", code.last_minute())),
+                ),
+            None => div().text_sm().text_color(p.muted).child("還沒讀到兌換碼"),
         };
-        card(p, "本週兌換碼").child(body).child(
+        let note = |text: &'static str| div().text_xs().text_color(p.muted).child(text);
+        card(p, "本週兌換碼").child(status).child(
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
+                .flex_col()
+                .gap_1()
                 .pt_3()
                 .border_t_1()
                 .border_color(p.border)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(160.))
-                        .text_xs()
-                        .text_color(p.muted)
-                        .child("綁鑿禮包：每週三 08:00～週六 04:59 販售"),
-                )
-                .child(button(
+                .child(note(
+                    "每週三中午在官方粉專〈週三小確幸〉公布，只在當天有效，23:59 過期。",
+                ))
+                .child(note("週三 12:00 起每 5 分鐘自動偵測，讀到新碼就停止。"))
+                .child(note("兌換方式：遊戲內右上角選單 → 設定 → 兌換獎勵。"))
+                .child(div().pt_1().flex().child(button(
                     &self.runtime,
                     p,
                     "refresh-code",
-                    "重新整理",
+                    "重新整理兌換碼",
                     Action::RefreshCode,
                     false,
                     true,
-                ))
-                .child(pressable(
-                    p,
-                    "open-topup",
-                    "儲值中心",
-                    false,
-                    true,
-                    |_, _, cx| cx.open_url(codes::TOPUP),
-                )),
+                ))),
         )
+    }
+
+    /// 儲值中心捷徑；付款由使用者在網頁自行完成。
+    fn topup_card(p: &Palette) -> Div {
+        card(p, "儲值中心")
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child("綁鑿禮包每週三 08:00 至週六 04:59 限量販售。"),
+            )
+            .child(div().flex().child(pressable(
+                p,
+                "open-topup",
+                "開啟儲值中心",
+                false,
+                true,
+                |_, _, cx| cx.open_url(codes::TOPUP),
+            )))
     }
 
     fn overview(&self, m: &Model, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -672,7 +687,7 @@ impl Dashboard {
             });
 
         let now = chrono::Utc::now().fixed_offset();
-        let today = card(p, "今日任務").children(m.settings.tasks.iter().map(|task| {
+        let today = card(p, "今日任務").children(m.ordered_tasks().into_iter().map(|task| {
             let job = task.job;
             let name = job.name();
             let (label, state_tone) = m.task_state(task);
@@ -757,13 +772,18 @@ impl Dashboard {
                     .flex()
                     .flex_wrap()
                     .gap_4()
-                    .child(div().flex_1().min_w(px(260.)).child(account))
-                    .child(div().flex_1().min_w(px(260.)).child(today))
+                    .items_start()
+                    .child(div().flex_1().min_w(px(300.)).child(today))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(260.))
-                            .child(self.code_card(m, p, cx)),
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(self.code_card(m, p, cx))
+                            .child(Self::topup_card(p))
+                            .child(account),
                     ),
             )
     }
@@ -803,7 +823,7 @@ impl Dashboard {
                 !s.paused,
                 Action::Pause,
             ))
-            .children(s.tasks.iter().map(|task| {
+            .children(m.ordered_tasks().into_iter().map(|task| {
                 let job = task.job;
                 let name = job.name();
                 let key = job.key();
