@@ -3579,9 +3579,11 @@ name = "nsh-benefits-app"
 version = "0.3.2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "gpui-kit",
  "nsh-benefits-core",
+ "png 0.18.1",
  "serde",
  "serde_json",
  "sha2",

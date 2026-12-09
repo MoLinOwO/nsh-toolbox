@@ -8,6 +8,7 @@ mod schedule;
 mod storage;
 mod summary;
 mod theme;
+mod theme_pack;
 mod ui;
 mod updater;
 
@@ -36,6 +37,12 @@ fn main() -> anyhow::Result<()> {
                 updater::cleanup_old();
             }
         });
+    }
+    if let Err(error) = theme_pack::load(&paths.config.with_file_name("schools.json")) {
+        let _ = storage::append(
+            &paths.log,
+            &format!("主題包讀取失敗，使用內建流派：{error:#}"),
+        );
     }
     match runtime::Runtime::load(paths) {
         Ok(runtime) => ui::run(runtime),

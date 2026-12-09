@@ -1,0 +1,82 @@
+{
+  "format": 1,
+  "schools": [
+    {
+      "id": "suimeng",
+      "name": "碎夢",
+      "dark": "93e3e5",
+      "light": "1f8a8f",
+      "secondary": "3b3f7a"
+    },
+    {
+      "id": "tieyi",
+      "name": "鐵衣",
+      "dark": "fcc76d",
+      "light": "b7791f",
+      "secondary": "6b4a2b"
+    },
+    {
+      "id": "xuehe",
+      "name": "血河",
+      "dark": "fb6d5d",
+      "light": "c8352a",
+      "secondary": "8e2430"
+    },
+    {
+      "id": "shenxiang",
+      "name": "神相",
+      "dark": "2f66fb",
+      "light": "1f4fd1",
+      "secondary": "a9c4ff"
+    },
+    {
+      "id": "suwen",
+      "name": "素問",
+      "dark": "fdb4ac",
+      "light": "d45d79",
+      "secondary": "7fc9b5"
+    },
+    {
+      "id": "jiuling",
+      "name": "九靈",
+      "dark": "9b5dfc",
+      "light": "6a2fd6",
+      "secondary": "3fb58a"
+    },
+    {
+      "id": "longyin",
+      "name": "龍吟",
+      "dark": "3acaa0",
+      "light": "168a68",
+      "secondary": "1f5e4e"
+    },
+    {
+      "id": "xuanji",
+      "name": "玄機",
+      "dark": "f3e79d",
+      "light": "a8862a",
+      "secondary": "6b5236"
+    },
+    {
+      "id": "chaoguang",
+      "name": "潮光",
+      "dark": "7fbfff",
+      "light": "2b7bc9",
+      "secondary": "2e5e8c"
+    },
+    {
+      "id": "canglan",
+      "name": "滄瀾",
+      "dark": "533fe4",
+      "light": "3e2bc4",
+      "secondary": "b9c2f5"
+    },
+    {
+      "id": "hongyin",
+      "name": "鴻音",
+      "dark": "facb0c",
+      "light": "b58a00",
+      "secondary": "b5532a"
+    }
+  ]
+}

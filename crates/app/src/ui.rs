@@ -105,6 +105,20 @@ fn card(p: &Palette, title: &'static str) -> Div {
         )
 }
 
+fn banner(text: String, fg: Rgba, bg: Rgba) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_2()
+        .rounded_md()
+        .bg(bg)
+        .text_color(fg)
+        .text_sm()
+        .child(div().flex_1().child(text))
+}
+
 /// 可用鍵盤聚焦的按鈕；停用時不接受點擊。
 fn button(
     runtime: &Arc<Runtime>,
@@ -649,20 +663,6 @@ impl Dashboard {
                     )),
             );
 
-        let banner = |text: String, fg: Rgba, bg: Rgba| {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .py_2()
-                .rounded_md()
-                .bg(bg)
-                .text_color(fg)
-                .text_sm()
-                .child(div().flex_1().child(text))
-        };
-
         let a = &m.account;
         let now = chrono::Utc::now();
         let account = card(p, "帳號")
@@ -775,9 +775,6 @@ impl Dashboard {
             .flex_col()
             .gap_4()
             .child(hero)
-            .when(!m.notice.is_empty(), |d| {
-                d.child(banner(m.notice.clone(), p.warn, p.warn_soft))
-            })
             .map(|d| match &m.update {
                 UpdateState::Available(v) => d.child(
                     banner(format!("有新版本 v{v}"), p.accent, p.accent_soft).child(button(
@@ -1069,12 +1066,21 @@ impl Dashboard {
                     .children(modes),
             )
             .child(div().text_sm().child("流派主題"))
+            .child(button(
+                r,
+                p,
+                "update-themes",
+                "更新流派主題",
+                Action::UpdateThemes,
+                false,
+                !m.busy,
+            ))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_1()
-                    .children(Accent::ALL.map(swatch)),
+                    .children(Accent::all().map(swatch)),
             );
 
         let working = matches!(m.update, UpdateState::Checking | UpdateState::Installing(_));
@@ -1193,6 +1199,9 @@ impl Render for Dashboard {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.page.label()),
                             )
+                            .when(!m.notice.is_empty(), |d| {
+                                d.child(banner(m.notice.clone(), p.warn, p.warn_soft))
+                            })
                             .child(page),
                     ),
             )

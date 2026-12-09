@@ -75,7 +75,7 @@ pub(crate) fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
         Err(e) => Err(e).with_context(|| format!("無法讀取 {}", path.display())),
     }
 }
-fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("缺少父目錄")?)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;

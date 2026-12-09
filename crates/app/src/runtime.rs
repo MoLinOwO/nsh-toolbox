@@ -60,6 +60,7 @@ pub(crate) enum Action {
     TicketsDown,
     Theme(ThemeMode),
     Accent(Accent),
+    UpdateThemes,
     CheckUpdate,
     InstallUpdate,
     /// 立刻重新讀取粉專兌換碼。
@@ -103,6 +104,7 @@ pub(crate) struct Model {
     discord_login: bool,
     stop: bool,
     blocked: bool,
+    update_themes: bool,
     check_update: bool,
     install_update: bool,
     next_update_check: Instant,
@@ -195,6 +197,7 @@ impl Runtime {
             revision: 0,
             update: UpdateState::Idle,
             exit: false,
+            update_themes: false,
             check_update: false,
             install_update: false,
             next_update_check: Instant::now() + UPDATE_FIRST_CHECK,
@@ -240,6 +243,10 @@ impl Runtime {
             Action::DiscordLogin if m.busy || m.discord_login => Ok(()),
             Action::DiscordLogin => {
                 m.discord_login = true;
+                Ok(())
+            }
+            Action::UpdateThemes => {
+                m.update_themes = true;
                 Ok(())
             }
             Action::CheckUpdate => {
@@ -353,6 +360,20 @@ impl Runtime {
                 }
                 m = self.model();
                 m.busy = false;
+                m.revision += 1;
+                continue;
+            }
+            if std::mem::take(&mut m.update_themes) {
+                m.busy = true;
+                m.revision += 1;
+                drop(m);
+                let result =
+                    crate::theme_pack::download(&self.paths.config.with_file_name("schools.json"));
+                m = self.model();
+                m.busy = false;
+                m.notice = result
+                    .map(str::to_owned)
+                    .unwrap_or_else(|e| format!("主題包更新失敗：{e:#}"));
                 m.revision += 1;
                 continue;
             }
@@ -848,7 +869,9 @@ mod tests {
         runtime.act(Action::Toggle(Job::Anniversary2026));
         runtime.act(Action::Toggle(Job::Discord));
         runtime.act(Action::Theme(ThemeMode::Dark));
-        runtime.act(Action::Accent(Accent::Xuehe));
+        runtime.act(Action::Accent(
+            Accent::try_from("xuehe".to_owned()).unwrap(),
+        ));
         let saved: Settings = storage::read(&runtime.paths.config).expect("設定應已保存");
         let times: Vec<_> = saved
             .tasks
@@ -866,7 +889,10 @@ mod tests {
         );
         assert_eq!(
             (saved.theme, saved.accent),
-            (ThemeMode::Dark, Accent::Xuehe)
+            (
+                ThemeMode::Dark,
+                Accent::try_from("xuehe".to_owned()).unwrap()
+            )
         );
         assert_eq!(runtime.model().settings.tasks[0].time.hour(), 23);
     }

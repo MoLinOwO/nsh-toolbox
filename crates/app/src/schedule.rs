@@ -410,7 +410,7 @@ mod tests {
             .expect("舊版設定檔");
             assert_eq!(
                 (settings.theme, settings.accent),
-                (ThemeMode::Dark, Accent::Suimeng)
+                (ThemeMode::Dark, Accent::default())
             );
             assert!(settings.paused && !settings.glass);
             assert_eq!(settings.tasks[0].time.format("%H:%M").to_string(), "08:30");
@@ -426,7 +426,7 @@ mod tests {
         assert_eq!(old.tickets, MAX_TICKETS, "舊設定預設投入 5 張");
         assert_eq!(
             (old.theme, old.accent),
-            (ThemeMode::System, Accent::Suimeng)
+            (ThemeMode::System, Accent::default())
         );
         assert_eq!(old.tasks.len(), Job::ALL.len());
         assert!(
