@@ -202,19 +202,22 @@ mod tests {
     use super::*;
     #[test]
     fn install_new_school_and_preserve_pack_after_invalid_update() {
-        let mut pack: serde_json::Value = serde_json::from_slice(BUILTIN).unwrap();
-        let list = pack["schools"].as_array_mut().unwrap();
+        let mut pack: serde_json::Value = serde_json::from_slice(BUILTIN).expect("內建主題包");
+        let list = pack["schools"].as_array_mut().expect("流派清單");
         let mut entry = list[0].clone();
         entry["id"] = "test-school".into();
-        entry["icon_png"] = STANDARD.encode(builtin_icon("suwen").unwrap()).into();
+        entry["icon_png"] = STANDARD
+            .encode(builtin_icon("suwen").expect("內建圖示"))
+            .into();
         list.push(entry);
-        let bytes = serde_json::to_vec(&pack).unwrap();
-        assert_eq!(parse(&bytes).unwrap().last().unwrap().id, "test-school");
-        let dir = tempfile::tempdir().unwrap();
+        let bytes = serde_json::to_vec(&pack).expect("序列化");
+        let schools = parse(&bytes).expect("主題包應可解析");
+        assert_eq!(schools.last().expect("新流派").id, "test-school");
+        let dir = tempfile::tempdir().expect("測試目錄");
         let path = dir.path().join("schools.json");
-        install(&path, &bytes).unwrap();
+        install(&path, &bytes).expect("安裝主題包");
         pack["schools"][11]["icon_png"] = "AAAA".into();
-        assert!(install(&path, &serde_json::to_vec(&pack).unwrap()).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(install(&path, &serde_json::to_vec(&pack).expect("序列化")).is_err());
+        assert_eq!(std::fs::read(&path).expect("讀取主題包"), bytes);
     }
 }

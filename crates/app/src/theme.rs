@@ -166,20 +166,20 @@ mod tests {
     fn system_mode_follows_window_appearance() {
         let light = Palette::new(
             ThemeMode::System,
-            Accent::try_from("suimeng".to_owned()).unwrap(),
+            Accent::try_from("suimeng".to_owned()).expect("內建流派"),
             WindowAppearance::Light,
             false,
         );
         let dark = Palette::new(
             ThemeMode::System,
-            Accent::try_from("suimeng".to_owned()).unwrap(),
+            Accent::try_from("suimeng".to_owned()).expect("內建流派"),
             WindowAppearance::VibrantDark,
             false,
         );
         assert!(!light.dark && dark.dark);
         let forced = Palette::new(
             ThemeMode::Light,
-            Accent::try_from("suimeng".to_owned()).unwrap(),
+            Accent::try_from("suimeng".to_owned()).expect("內建流派"),
             WindowAppearance::Dark,
             false,
         );
@@ -207,13 +207,13 @@ mod tests {
         }
         let opaque = Palette::new(
             ThemeMode::Light,
-            Accent::try_from("suwen".to_owned()).unwrap(),
+            Accent::try_from("suwen".to_owned()).expect("內建流派"),
             WindowAppearance::Light,
             false,
         );
         let frosted = Palette::new(
             ThemeMode::Light,
-            Accent::try_from("suwen".to_owned()).unwrap(),
+            Accent::try_from("suwen".to_owned()).expect("內建流派"),
             WindowAppearance::Light,
             true,
         );
