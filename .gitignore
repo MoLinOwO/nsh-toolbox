@@ -1,7 +1,4 @@
-__pycache__/
-*.py[cod]
-.venv/
-venv/
+/target/
 .env
 .env.*
 sessions*.json*
@@ -12,5 +9,3 @@ sessions*.json*
 DevToolsActivePort
 profiles/
 browser-data/
-
-/target/
