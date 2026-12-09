@@ -12,3 +12,5 @@ sessions*.json*
 DevToolsActivePort
 profiles/
 browser-data/
+
+/target/

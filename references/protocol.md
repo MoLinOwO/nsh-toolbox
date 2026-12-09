@@ -29,7 +29,7 @@ nshmhmt_common_h5_account_token=<jwt>; domain=.swordofjustice.com; path=/; secur
 GET /public/nshm/common_activity_auth/logout/account
 ```
 
-帶上 `nshmhmt_common_h5_account_token` cookie。觀察到回應 code == 0，並以 value=deleted; Max-Age=0 要求刪除該 cookie；這不能證明伺服器撤銷了所有舊 token。Python HTTP 呼叫也不會自動更改瀏覽器的 cookie，需另行操作。
+帶上 `nshmhmt_common_h5_account_token` cookie。觀察到回應 code == 0，並以 value=deleted; Max-Age=0 要求刪除該 cookie；這不能證明伺服器撤銷了所有舊 token。工具的 HTTP 呼叫不會自動更改瀏覽器的 cookie，需另行操作。
 
 本機帳號測試中，此操作後 roleInfoToken 仍能簽發；其他帳號、其他登出流程或未來版本可能不同。
 
@@ -102,7 +102,7 @@ Chromium 的固定埠模式不應依賴 DevToolsActivePort 檔案：目前[上�
 
 ## 與 MCP 的關係
 
-此 skill 不需要 Chrome DevTools MCP。scripts/sword_session.py 自己實作最小 CDP 客戶端（websocket-client）。capture、帶 --browser 的操作，以及 refresh 退回 capture 時都需要 CDP；restore 不帶 --browser、mint、status 走 HTTP。
+此 skill 不需要 Chrome DevTools MCP。crates/core/src/browser.rs 自己實作最小 CDP 客戶端（tungstenite）。capture、帶 --browser 的操作，以及 refresh 退回 capture 時都需要 CDP；restore 不帶 --browser、mint、status 走 HTTP。
 
 外部的 MCP 工具（例如用來在頁面上點擊或檢視渲染結果）可以輔助驗證，但不是必要條件。
 
@@ -161,7 +161,7 @@ VIP 前端常數：禮包 status=1 未解鎖、2 可領、3 已領、4 可補領
 
 2026-11-28 依目前[主程式](https://www.swordofjustice.com/pc/zt/20261022115521/assets/main-DTCitlhL.js)及[互動模組](https://www.swordofjustice.com/pc/zt/20261022115521/assets/tab-gH5u3Ghs.js)加入每日抽獎。前端提交 betDay / ticketCount，經既有攔截器轉為原始 HTTP 的 bet_day / ticket_count。
 
-抽獎狀態欄位：bet_id 為當日投入紀錄 ID；ticket_count 為當日已投入張數；score 為可用券餘額。button_status 為 1 未登入、2 可投入、3 已投入、4 截止、5 已結算，另檢查 can_bet、phone_bound、max_tickets=5。display_date、server_time、bet_deadline 須為同一個台北日期；解析官方奈秒時間時截到微秒以相容 Python 3.10。
+抽獎狀態欄位：bet_id 為當日投入紀錄 ID；ticket_count 為當日已投入張數；score 為可用券餘額。button_status 為 1 未登入、2 可投入、3 已投入、4 截止、5 已結算，另檢查 can_bet、phone_bound、max_tickets=5。display_date、server_time、bet_deadline 須為同一個台北日期；官方時間含 9 位小數，以 RFC 3339 解析。
 
 bet_day 依官方前端 `betDay ?? ""` 處理：狀態有值時保留原格式（YYYYMMDD 或 YYYY-MM-DD）並須為同一天，不同天就停止；狀態沒有此欄位時送空字串，由伺服器決定當日輪次，工具不以本機日期猜填。2026-11-28 版本在缺少時直接停止，是排程未投入的可能原因（未取得排程紀錄確認），2026-12-10 修正。
 
