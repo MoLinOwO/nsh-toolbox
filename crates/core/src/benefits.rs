@@ -130,7 +130,12 @@ pub struct RunReport {
     pub sites: Vec<SiteReport>,
 }
 
-fn verify_identity(client: &Client, site: Site, session: &Session) -> Result<()> {
+/// 核對 session 的帳號、角色、伺服器與活動，通過後回傳已驗證的共用帳號資訊。
+pub(crate) fn verify_identity(
+    client: &Client,
+    site: Site,
+    session: &Session,
+) -> Result<Map<String, Value>> {
     let (aid, role, server) = session.identity();
     for (field, value) in [
         ("account_token", Some(session.account_token.as_str())),
@@ -158,7 +163,7 @@ fn verify_identity(client: &Client, site: Site, session: &Session) -> Result<()>
             "{site} 帳號、角色、伺服器或活動不符，停止操作"
         )));
     }
-    Ok(())
+    Ok(info)
 }
 
 fn rows<'a>(data: &'a Map<String, Value>, field: &str) -> Result<&'a [Value]> {

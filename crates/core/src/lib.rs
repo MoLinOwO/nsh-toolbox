@@ -12,6 +12,7 @@ pub mod discord;
 mod error;
 mod http;
 pub mod lottery;
+pub mod member;
 mod site;
 mod store;
 mod token;

@@ -1,6 +1,6 @@
 //! 視窗與匣選單共用同一個背景工作者：綁定、各任務的每日流程與自動更新依序執行，不會同時進行。
 use crate::{
-    binding, codes,
+    binding, codes, member_cache,
     schedule::{self, Attempt, History, Job, ResultKind, Settings, Task},
     storage::{self, Paths},
     summary::{self, Summary, Tone},
@@ -17,6 +17,7 @@ use nsh_benefits_core::{
     discord::{self, CheckIn},
     expires_at,
     lottery::MAX_TICKETS,
+    member::MemberProfile,
     taipei,
 };
 use std::{
@@ -65,6 +66,8 @@ pub(crate) enum Action {
     InstallUpdate,
     /// 立刻重新讀取粉專兌換碼。
     RefreshCode,
+    RefreshProfile,
+    FollowSchool,
 }
 
 /// 更新檢查與安裝的狀態。
@@ -84,6 +87,7 @@ pub(crate) struct Account {
     pub uid: Option<String>,
     /// 伺服器名稱；舊登入資料尚未補上名稱時顯示伺服器 ID。
     pub server: Option<String>,
+    server_id: Option<String>,
     pub expires: Option<DateTime<FixedOffset>>,
     pub sites: Vec<(&'static str, bool)>,
     pub error: Option<String>,
@@ -94,6 +98,13 @@ pub(crate) struct Model {
     pub history: History,
     pub lines: Vec<String>,
     pub account: Account,
+    pub profile: Option<MemberProfile>,
+    pub profile_updated: Option<DateTime<FixedOffset>>,
+    pub profile_message: String,
+    pub profile_needs_binding: bool,
+    pub avatar: Option<Arc<gpui_kit::Image>>,
+    pub binding: bool,
+    next_profile_check: Instant,
     pub notice: String,
     pub busy: bool,
     pub revision: u64,
@@ -149,6 +160,7 @@ fn account(path: &Path) -> Account {
                 role: None,
                 uid: None,
                 server: None,
+                server_id: None,
                 expires: None,
                 sites: sites(None),
                 error: Some("無法讀取帳號資料，請檢查 session 檔格式與權限".into()),
@@ -163,6 +175,7 @@ fn account(path: &Path) -> Account {
         role: role.and_then(|s| s.role_name.clone()),
         uid: role.and_then(|s| s.role_id.clone()),
         server: role.and_then(|s| s.server_name.clone().or_else(|| s.server_id.clone())),
+        server_id: role.and_then(|s| s.server_id.clone()),
         expires: role
             .and_then(|s| {
                 s.role_info_token
@@ -177,6 +190,12 @@ fn account(path: &Path) -> Account {
     }
 }
 
+impl Account {
+    fn key(&self) -> Option<(&str, &str)> {
+        Some((self.uid.as_deref()?, self.server_id.as_deref()?))
+    }
+}
+
 impl Runtime {
     pub fn load(paths: Paths) -> Result<Arc<Self>> {
         Self::with_store(paths, default_store_path())
@@ -186,11 +205,25 @@ impl Runtime {
         let history = storage::read(&paths.state)?;
         let lines = storage::tail(&paths.log, LOG_LINES)?;
 
+        let account = account(&store);
+        let (cache, profile_message) = if account.error.is_none() {
+            member_cache::load(&paths.state, account.key())
+        } else {
+            (None, "無法確認目前角色，請檢查登入資料".into())
+        };
+        let avatar = cache.as_ref().and_then(|cache| cache.image());
         let model = Model {
             settings,
             history,
             lines,
-            account: account(&store),
+            account,
+            avatar,
+            profile_updated: cache.as_ref().map(|cache| cache.updated),
+            profile: cache.map(|cache| cache.profile),
+            profile_message,
+            profile_needs_binding: false,
+            next_profile_check: Instant::now(),
+            binding: false,
             notice: String::new(),
             busy: false,
             queued: Vec::new(),
@@ -242,6 +275,7 @@ impl Runtime {
             Action::Bind if m.busy || m.bind => Ok(()),
             Action::Bind => {
                 m.bind = true;
+                m.binding = true;
                 Ok(())
             }
             Action::DiscordLogin if m.busy || m.discord_login => Ok(()),
@@ -262,6 +296,11 @@ impl Runtime {
                 Ok(())
             }
             Action::InstallUpdate => Ok(()),
+            Action::RefreshProfile => {
+                m.next_profile_check = Instant::now();
+                m.profile_message = "等待更新名片…".into();
+                Ok(())
+            }
             Action::RefreshCode => {
                 m.next_code_check = SystemClock.now();
                 Ok(())
@@ -300,7 +339,11 @@ impl Runtime {
             Action::TicketsUp => s.tickets = (s.tickets + 1).min(MAX_TICKETS),
             Action::TicketsDown => s.tickets = s.tickets.saturating_sub(1).max(1),
             Action::Theme(theme) => s.theme = theme,
-            Action::Accent(accent) => s.accent = accent,
+            Action::Accent(accent) => {
+                s.follow_school = false;
+                s.accent = accent;
+            }
+            Action::FollowSchool => s.follow_school = !s.follow_school,
             _ => unreachable!("只有設定操作會進入此處"),
         }
         if let Err(e) = storage::save(&self.paths.config, &s) {
@@ -367,6 +410,15 @@ impl Runtime {
                 m.revision += 1;
                 continue;
             }
+            if m.account.key().is_some() && Instant::now() >= m.next_profile_check {
+                m.next_profile_check = Instant::now() + Duration::from_secs(30 * 60);
+                m.profile_message = "正在更新會員名片…".into();
+                m.revision += 1;
+                drop(m);
+                self.refresh_profile(&Client::live());
+                m = self.model();
+                continue;
+            }
             if std::mem::take(&mut m.update_themes) {
                 m.busy = true;
                 m.revision += 1;
@@ -424,6 +476,63 @@ impl Runtime {
         m.lines.push(line);
         m.revision += 1;
     }
+    fn sync_account(&self, m: &mut Model, account: Account) {
+        if m.account.key() != account.key() {
+            m.profile = None;
+            m.avatar = None;
+            m.profile_updated = None;
+            m.profile_needs_binding = false;
+            m.profile_message = if account.error.is_some() {
+                "無法確認目前角色，請檢查登入資料".into()
+            } else {
+                member_cache::clear(&self.paths.state)
+                    .err()
+                    .map_or_else(String::new, |e| format!("無法清除舊名片：{e}"))
+            };
+            m.next_profile_check = Instant::now();
+        }
+        m.account = account;
+    }
+
+    fn refresh_profile(&self, client: &Client) {
+        let identity = account(&self.store);
+        let result = member_cache::fetch(client, &self.store, identity.key());
+        // 讀取期間 CLI 也可能重新綁定，套用前再比對目前角色。
+        let current = account(&self.store);
+        let mut m = self.model();
+        self.sync_account(&mut m, current);
+        if m.account.key() != identity.key() {
+            m.revision += 1;
+            return;
+        }
+        match result {
+            Ok(mut cache) => {
+                if cache.avatar_png.is_none()
+                    && cache.profile.avatar.is_some()
+                    && m.profile.as_ref().and_then(|p| p.avatar.as_ref())
+                        == cache.profile.avatar.as_ref()
+                    && let (Some(old), _) = member_cache::load(&self.paths.state, m.account.key())
+                {
+                    cache.avatar_png = old.avatar_png;
+                }
+                let saved = cache.save(&self.paths.state);
+                m.avatar = cache.image();
+                m.profile = Some(cache.profile);
+                m.profile_updated = Some(cache.updated);
+                m.profile_needs_binding = false;
+                m.profile_message = saved
+                    .err()
+                    .map_or_else(String::new, |e| format!("名片已更新，但快取寫入失敗：{e}"));
+            }
+            Err(e) => {
+                m.profile_needs_binding =
+                    matches!(e, Error::NeedsBinding(_) | Error::Rejected { .. });
+                m.profile_message = format!("名片更新失敗：{e}");
+            }
+        }
+        m.revision += 1;
+    }
+
     /// 讀取粉專 RSS 的兌換碼；換新碼時寫入紀錄並保存，再依結果排定下次讀取。
     fn refresh_code(&self) {
         let result = codes::fetch();
@@ -530,10 +639,12 @@ impl Runtime {
         self.line(&message);
         let account = account(&self.store);
         let mut m = self.model();
-        m.account = account;
+        self.sync_account(&mut m, account);
+        m.binding = false;
         m.busy = false;
         if result.is_ok() {
             m.notice.clear();
+            m.next_profile_check = Instant::now();
             // 重新綁定後今天可以再跑，不受先前「需要重新綁定」的停止重試影響。
             for (job, task) in &mut m.history.tasks {
                 if job.site().is_some() {
@@ -643,12 +754,25 @@ impl Runtime {
             m.blocked = true;
             m.notice = format!("儲存狀態失敗，排程已停止：{e:#}");
         }
-        m.account = account;
+        self.sync_account(&mut m, account);
+        if job == Job::Vip && kind == ResultKind::Done {
+            m.next_profile_check = Instant::now();
+        }
         m.revision += 1;
     }
 }
 
 impl Model {
+    pub fn effective_accent(&self) -> Accent {
+        if self.settings.follow_school
+            && let Some(school) = self.profile.as_ref().and_then(|p| p.school.as_deref())
+            && let Some(accent) = Accent::all().find(|a| a.label() == school.trim())
+        {
+            return accent;
+        }
+        self.settings.accent
+    }
+
     /// 顯示用的任務順序：可執行的依時間由早到晚，停用或活動已結束的排最後。
     pub fn ordered_tasks(&self) -> Vec<&Task> {
         let now = SystemClock.now();
@@ -898,6 +1022,25 @@ mod tests {
         );
         assert_eq!((saved.theme, saved.accent), (ThemeMode::Dark, xuehe));
         assert_eq!(runtime.model().settings.tasks[0].time.hour(), 23);
+    }
+    #[test]
+    fn following_the_role_school_preserves_a_manual_choice() {
+        let dir = tempfile::tempdir().expect("測試目錄");
+        let runtime = isolated(dir.path());
+        let fixed = Accent::try_from("xuehe".to_owned()).expect("血河");
+        let school = Accent::try_from("suwen".to_owned()).expect("素問");
+        runtime.act(Action::Accent(fixed));
+        runtime.model().profile = Some(MemberProfile {
+            school: Some(school.label().into()),
+            ..Default::default()
+        });
+        runtime.act(Action::FollowSchool);
+        assert_eq!(runtime.model().effective_accent(), school);
+        runtime.act(Action::FollowSchool);
+        assert_eq!(runtime.model().effective_accent(), fixed);
+        runtime.act(Action::FollowSchool);
+        runtime.act(Action::Accent(fixed));
+        assert!(!runtime.model().settings.follow_school);
     }
     #[test]
     fn tasks_show_by_time_with_disabled_last() {

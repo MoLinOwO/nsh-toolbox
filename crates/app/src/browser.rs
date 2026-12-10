@@ -3,14 +3,17 @@
 //! 網頁要求開新視窗時改開成新分頁，並沿用原頁的 WebView2 環境，
 //! 所以登入 SDK 這類依賴 window.opener 的流程照常運作。
 //! 儲值頁載入後若尚未登入，自動以已綁定角色的 UID 登入。
-use crate::{codes, theme::Palette, ui::pressable};
+use crate::{codes, theme::Palette};
 use anyhow::{Result, bail};
-use gpui_kit::{Div, FontWeight, Role, Stateful, Window, div, prelude::*, px};
+use gpui_kit::{
+    App, ClickEvent, Div, ElementId, FontWeight, Role, ScrollHandle, SharedString, Stateful,
+    Window, div, point, prelude::*, px,
+};
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     num::NonZeroIsize,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -43,6 +46,8 @@ struct Tabs {
     closed: Vec<u64>,
     /// 分頁或標題有變動，需要重繪分頁列。
     changed: bool,
+    /// 目前分頁要捲進分頁列的可見範圍（新增、選取或關閉分頁之後）。
+    reveal: bool,
     /// 每個分頁載入時注入的自動登入腳本；尚未綁定角色時沒有。
     login: Option<String>,
 }
@@ -166,6 +171,7 @@ fn open_tab(
     tabs.list.push(Tab { id, view, title });
     tabs.active = tabs.list.len() - 1;
     tabs.changed = true;
+    tabs.reveal = true;
     Ok(response)
 }
 
@@ -179,10 +185,119 @@ fn on_active(tabs: &Shared, f: impl FnOnce(&WebView) -> wry::Result<()>) {
     }
 }
 
+/// 分頁列上的圖示。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Glyph {
+    Back,
+    Forward,
+    Reload,
+    Home,
+    Close,
+    Previous,
+    Next,
+}
+
+/// 圖示字型：Windows 內建的 Segoe 圖示字型有向量圖示；找不到字型時改用一般字型裡的符號。
+#[derive(Clone, Copy)]
+struct Glyphs(Option<&'static str>);
+
+impl Glyphs {
+    const FONTS: [&'static str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
+
+    fn detect(window: &Window) -> Self {
+        let installed = window.text_system().all_font_names();
+        Self(
+            Self::FONTS
+                .into_iter()
+                .find(|font| installed.iter().any(|name| name.as_str() == *font)),
+        )
+    }
+
+    fn symbol(self, glyph: Glyph) -> &'static str {
+        let icons = self.0.is_some();
+        match glyph {
+            Glyph::Back if icons => "\u{e72b}",
+            Glyph::Forward if icons => "\u{e72a}",
+            Glyph::Reload if icons => "\u{e72c}",
+            Glyph::Home if icons => "\u{e80f}",
+            Glyph::Close if icons => "\u{e711}",
+            Glyph::Previous if icons => "\u{e76b}",
+            Glyph::Next if icons => "\u{e76c}",
+            Glyph::Back => "←",
+            Glyph::Forward => "→",
+            Glyph::Reload => "↻",
+            Glyph::Home => "⌂",
+            Glyph::Close => "×",
+            Glyph::Previous => "‹",
+            Glyph::Next => "›",
+        }
+    }
+}
+
+fn go_home(view: &WebView) -> wry::Result<()> {
+    view.load_url(codes::TOPUP)
+}
+
+/// 導覽按鈕的圖示、自動化代號、無障礙名稱與動作。代號沿用先前的文字按鈕，UI 自動化不受影響。
+type NavAction = fn(&WebView) -> wry::Result<()>;
+const NAV: [(Glyph, &str, &str, NavAction); 4] = [
+    (Glyph::Back, "back", "上一頁", WebView::go_back),
+    (Glyph::Forward, "forward", "下一頁", WebView::go_forward),
+    (Glyph::Reload, "reload", "重新整理", WebView::reload),
+    (Glyph::Home, "home", "儲值首頁", go_home),
+];
+
+/// 捲動箭頭每按一次移動的距離（邏輯像素）。
+const ARROW_STEP: f32 = 160.;
+
+/// 分頁列的水平偏移量（0 到 -max）加上 `delta` 之後夾回範圍內。
+fn scrolled(offset: f32, max: f32, delta: f32) -> f32 {
+    (offset + delta).clamp(-max.max(0.), 0.)
+}
+
+/// 只有圖示的按鈕：32 像素見方、有鍵盤焦點外框，名稱由無障礙標籤提供。
+fn icon_button(
+    p: &Palette,
+    glyphs: Glyphs,
+    glyph: Glyph,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (focus, hover) = (p.focus, p.hover);
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size_8()
+        .rounded_md()
+        .text_sm()
+        .text_color(p.text)
+        .when_some(glyphs.0, |d, font| d.font_family(font))
+        .border_2()
+        .border_color(gpui_kit::transparent_black())
+        .hover(move |s| s.bg(hover))
+        .focus_visible(move |s| s.border_color(focus))
+        .on_click(on_click)
+        .child(glyphs.symbol(glyph))
+}
+
 pub(crate) struct Browser {
     tabs: Shared,
     /// 已套用到 WebView 的位置、目前分頁、分頁數與是否顯示；有變動才呼叫 Win32。
     applied: Option<(Rect, usize, usize, bool)>,
+    /// 分頁列的水平捲動：分頁超出寬度時用滾輪或兩側箭頭移動。
+    strip: ScrollHandle,
+    /// 上次畫分頁列時是否顯示了捲動箭頭；與實際版面不同時要重畫。
+    arrows: Cell<bool>,
+    glyphs: Glyphs,
     _context: WebContext,
 }
 
@@ -202,6 +317,9 @@ impl Browser {
         Ok(Self {
             tabs,
             applied: None,
+            strip: ScrollHandle::new(),
+            arrows: Cell::new(false),
+            glyphs: Glyphs::detect(window),
             _context: context,
         })
     }
@@ -229,13 +347,15 @@ impl Browser {
                 tabs.list = kept;
                 tabs.active = tabs.active.min(tabs.list.len().saturating_sub(1));
                 removed = gone;
+                tabs.reveal = true;
             }
             let changed = std::mem::take(&mut tabs.changed) || !removed.is_empty();
             (removed, changed)
         };
         // 釋放 WebView 會處理訊息迴圈，放在借用之外。
         drop(removed);
-        changed
+        // 捲動箭頭要跟實際版面一致：分頁超出寬度才出現，放得下就消失。
+        changed || (self.strip.max_offset().x > px(0.)) != self.arrows.get()
     }
 
     /// 讓 WebView 貼齊內容區；離開儲值中心頁時全部隱藏。
@@ -263,14 +383,24 @@ impl Browser {
         }
     }
 
-    /// 分頁列：上一頁、下一頁、重新整理、儲值首頁與分頁。只剩一個分頁時不能關閉。
+    /// 分頁列：上一頁、下一頁、重新整理、儲值首頁（圖示按鈕）與分頁。只剩一個分頁時不能關閉。
+    /// 分頁超出寬度時可用滾輪或兩側箭頭捲動；新增、選取或關閉分頁後，目前分頁會捲進可見範圍。
     pub fn bar(&self, p: &Palette) -> Div {
-        let nav = |id: &'static str, label: &'static str, act: fn(&WebView) -> wry::Result<()>| {
+        let nav = NAV.map(|(glyph, id, label, act)| {
             let tabs = self.tabs.clone();
-            pressable(p, id, label, false, true, move |_, _, _| {
+            icon_button(p, self.glyphs, glyph, id, label, move |_, _, _| {
                 on_active(&tabs, act)
             })
-        };
+            .accessibility_id(id)
+        });
+        let (active, reveal) = self
+            .tabs
+            .try_borrow_mut()
+            .map(|mut tabs| (tabs.active, std::mem::take(&mut tabs.reveal)))
+            .unwrap_or_default();
+        if reveal {
+            self.strip.scroll_to_item(active);
+        }
         let items: Vec<_> = self
             .tabs
             .try_borrow()
@@ -283,6 +413,18 @@ impl Browser {
                     .collect()
             })
             .unwrap_or_default();
+        let overflow = self.strip.max_offset().x > px(0.);
+        self.arrows.set(overflow);
+        let arrow = |glyph: Glyph, id: &'static str, label: &'static str, delta: f32| {
+            let strip = self.strip.clone();
+            icon_button(p, self.glyphs, glyph, id, label, move |_, window, _| {
+                let offset = strip.offset();
+                let x = scrolled(f32::from(offset.x), f32::from(strip.max_offset().x), delta);
+                strip.set_offset(point(px(x), offset.y));
+                window.refresh();
+            })
+            .accessibility_id(id)
+        };
         div()
             .flex()
             .flex_shrink_0()
@@ -293,22 +435,40 @@ impl Browser {
             .bg(p.sidebar)
             .border_b_1()
             .border_color(p.border)
-            .child(nav("back", "上一頁", WebView::go_back))
-            .child(nav("forward", "下一頁", WebView::go_forward))
-            .child(nav("reload", "重新整理", WebView::reload))
-            .child(nav("home", "儲值首頁", |view| {
-                view.load_url(codes::TOPUP)
-            }))
+            .children(nav)
             .child(
                 div()
+                    .w(px(1.))
+                    .h(px(18.))
+                    .mx_1()
+                    .flex_shrink_0()
+                    .bg(p.border),
+            )
+            .when(overflow, |d| {
+                d.child(arrow(
+                    Glyph::Previous,
+                    "tabs-previous",
+                    "向左捲動分頁",
+                    ARROW_STEP,
+                ))
+            })
+            .child(
+                div()
+                    .id("tab-strip")
+                    .accessibility_id("tab-strip")
+                    .role(Role::TabList)
+                    .aria_label("分頁")
                     .flex()
                     .flex_1()
                     .min_w_0()
                     .gap_1()
-                    .pl_2()
-                    .overflow_hidden()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.strip)
                     .children(items),
             )
+            .when(overflow, |d| {
+                d.child(arrow(Glyph::Next, "tabs-next", "向右捲動分頁", -ARROW_STEP))
+            })
     }
 
     fn tab(&self, p: &Palette, tab: &Tab, active: bool, closable: bool) -> Stateful<Div> {
@@ -323,31 +483,37 @@ impl Browser {
         } else {
             title
         };
-        let (hover, surface, muted) = (p.hover, p.surface, p.muted);
+        let (hover, focus) = (p.hover, p.focus);
         let select = self.tabs.clone();
         let close = self.tabs.clone();
         div()
             .id(("tab", id as usize))
+            .accessibility_id(format!("tab-{id}"))
             .role(Role::Tab)
             .aria_label(title.clone())
             .aria_selected(active)
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
             .flex()
-            .flex_shrink(1.)
+            .flex_shrink_0()
             .items_center()
             .gap_1()
-            .min_w(px(72.))
-            .max_w(px(220.))
+            .min_w(px(96.))
+            .max_w(px(200.))
             .h(px(32.))
             .pl_3()
             .pr_1()
             .rounded_md()
             .text_sm()
-            .cursor_pointer()
+            .border_2()
+            .border_color(gpui_kit::transparent_black())
+            .focus_visible(move |s| s.border_color(focus))
             .map(|d| {
                 if active {
-                    d.bg(surface).font_weight(FontWeight::MEDIUM)
+                    d.bg(p.surface).font_weight(FontWeight::MEDIUM)
                 } else {
-                    d.text_color(muted).hover(move |s| s.bg(hover))
+                    d.text_color(p.muted).hover(move |s| s.bg(hover))
                 }
             })
             .on_click(move |_, window, _| {
@@ -355,6 +521,7 @@ impl Browser {
                     && let Some(index) = tabs.list.iter().position(|tab| tab.id == id)
                 {
                     tabs.active = index;
+                    tabs.reveal = true;
                 }
                 window.refresh();
             })
@@ -365,26 +532,92 @@ impl Browser {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(title),
+                    .child(title.clone()),
             )
             .when(closable, |d| {
                 d.child(
-                    div()
-                        .id(("close", id as usize))
-                        .role(Role::Button)
-                        .aria_label("關閉分頁")
-                        .px_1p5()
-                        .rounded_sm()
-                        .hover(move |s| s.bg(hover))
-                        .child("×")
-                        .on_click(move |_, window, cx| {
+                    icon_button(
+                        p,
+                        self.glyphs,
+                        Glyph::Close,
+                        ("close", id as usize),
+                        format!("關閉分頁：{title}"),
+                        move |_, window, cx| {
                             cx.stop_propagation();
                             if let Ok(mut tabs) = close.try_borrow_mut() {
                                 tabs.closed.push(id);
                             }
                             window.refresh();
-                        }),
+                        },
+                    )
+                    .size_6()
+                    .accessibility_id(format!("tab-close-{id}"))
+                    .text_color(p.muted),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nav_buttons_keep_their_ids_and_have_accessible_names() {
+        let ids: Vec<_> = NAV.iter().map(|(_, id, _, _)| *id).collect();
+        assert_eq!(
+            ids,
+            ["back", "forward", "reload", "home"],
+            "代號沿用先前的文字按鈕，UI 自動化不受影響"
+        );
+        let mut labels: Vec<_> = NAV.iter().map(|(_, _, label, _)| *label).collect();
+        assert!(labels.iter().all(|label| !label.trim().is_empty()));
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), NAV.len(), "每個圖示按鈕的名稱都不同");
+    }
+
+    #[test]
+    fn every_glyph_has_its_own_symbol_in_both_font_modes() {
+        let all = [
+            Glyph::Back,
+            Glyph::Forward,
+            Glyph::Reload,
+            Glyph::Home,
+            Glyph::Close,
+            Glyph::Previous,
+            Glyph::Next,
+        ];
+        for glyphs in [Glyphs(Some("Segoe MDL2 Assets")), Glyphs(None)] {
+            let mut symbols: Vec<_> = all.iter().map(|&glyph| glyphs.symbol(glyph)).collect();
+            assert!(symbols.iter().all(|symbol| !symbol.is_empty()));
+            symbols.sort_unstable();
+            symbols.dedup();
+            assert_eq!(symbols.len(), all.len(), "每個圖示的符號都不同");
+        }
+        // 沒有圖示字型時不能送出私用區字元，否則會顯示缺字方框。
+        assert!(all.iter().all(|&glyph| {
+            Glyphs(None)
+                .symbol(glyph)
+                .chars()
+                .all(|c| !('\u{e000}'..='\u{f8ff}').contains(&c))
+        }));
+    }
+
+    #[test]
+    fn scroll_arrows_stay_inside_the_strip() {
+        assert_eq!(scrolled(0., 300., -ARROW_STEP), -160.);
+        assert_eq!(
+            scrolled(-200., 300., -ARROW_STEP),
+            -300.,
+            "右端不超過可捲動範圍"
+        );
+        assert_eq!(scrolled(-100., 300., ARROW_STEP), 0., "左端停在開頭");
+        assert_eq!(scrolled(0., 0., -ARROW_STEP), 0., "放得下時不捲動");
+        assert_eq!(
+            scrolled(-10., -5., ARROW_STEP),
+            0.,
+            "異常的範圍也不會往外捲"
+        );
     }
 }

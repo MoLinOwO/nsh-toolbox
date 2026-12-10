@@ -39,6 +39,15 @@ impl ServerReply {
     }
 }
 
+/// 選用查詢的結果：資料，或網站明確拒絕時的 code 與訊息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// code 為 0 時的 `data` 物件。
+    Data(Map<String, Value>),
+    /// 網站以非 0 的 code 拒絕。
+    Refused(ServerReply),
+}
+
 /// 活動 API 用戶端；網路與時間來源可替換。
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -79,15 +88,15 @@ impl Client {
         headers
     }
 
-    /// 單次活動 API 請求；只送一次，網站拒絕或格式改變即停止。
-    fn activity(
+    /// 單次活動 API 請求並解析 JSON；只送一次，連線、狀態碼或 JSON 有問題即停止。
+    fn exchange(
         &self,
         site: Site,
         session: &Session,
         method: Method,
         path: &str,
         payload: Option<&Value>,
-    ) -> Result<Map<String, Value>> {
+    ) -> Result<Value> {
         site.require_active(self.now())?;
         let base = if path == LOGIN_INFO_PATH {
             API
@@ -114,8 +123,19 @@ impl Client {
         if response.status != 200 {
             return Err(failed(format!("HTTP {}", response.status)));
         }
-        let body: Value =
-            serde_json::from_str(&response.body).map_err(|_| failed("ValueError".to_owned()))?;
+        serde_json::from_str(&response.body).map_err(|_| failed("ValueError".to_owned()))
+    }
+
+    /// 單次活動 API 請求；只送一次，網站拒絕或格式改變即停止。
+    fn activity(
+        &self,
+        site: Site,
+        session: &Session,
+        method: Method,
+        path: &str,
+        payload: Option<&Value>,
+    ) -> Result<Map<String, Value>> {
+        let body = self.exchange(site, session, method, path, payload)?;
         let code = body.get("code");
         if code.and_then(Value::as_i64) != Some(0) || code.is_some_and(Value::is_boolean) {
             let shown = code.map_or_else(|| "?".to_owned(), Value::to_string);
@@ -138,6 +158,33 @@ impl Client {
     /// 活動已過期、連線失敗、網站拒絕或 `data` 不是物件時回傳錯誤。
     pub fn get(&self, site: Site, session: &Session, path: &str) -> Result<Map<String, Value>> {
         self.activity(site, session, Method::Get, path, None)
+    }
+
+    /// 唯讀查詢；網站以非 0 的 code 拒絕時回傳其 code 與訊息，由呼叫端決定是否算錯誤。
+    ///
+    /// # Errors
+    ///
+    /// 活動已過期、連線失敗、缺少 code 或 `data` 不是物件時回傳錯誤。
+    pub(crate) fn lookup(&self, site: Site, session: &Session, path: &str) -> Result<Lookup> {
+        let body = self.exchange(site, session, Method::Get, path, None)?;
+        let changed = || Error::stop(format!("{path} 回應格式改變，停止操作"));
+        let code = body
+            .get("code")
+            .and_then(Value::as_i64)
+            .ok_or_else(changed)?;
+        if code != 0 {
+            return Ok(Lookup::Refused(ServerReply {
+                code: Some(code),
+                message: body
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }));
+        }
+        match body.get("data") {
+            Some(Value::Object(data)) => Ok(Lookup::Data(data.clone())),
+            _ => Err(changed()),
+        }
     }
 
     /// 寫入請求；只送一次，失敗時標記為結果未確認。
@@ -400,6 +447,49 @@ mod tests {
             client.get(Site::Vip, &session, "/b"),
             Err(Error::Stop(_))
         ));
+    }
+
+    #[test]
+    fn lookup_reports_a_refusal_with_its_message_and_stops_on_malformed_bodies() {
+        let (client, mock) = client(MockTransport::new(|request| {
+            let body = if request.url.ends_with("/refused") {
+                json!({"code": 30001, "message": "活動未開放", "data": null})
+            } else if request.url.ends_with("/no-code") {
+                json!({"data": {}})
+            } else if request.url.ends_with("/list") {
+                json!({"code": 0, "data": [1]})
+            } else {
+                json!({"code": 0, "data": {"a": 1}})
+            };
+            Ok(Response {
+                status: 200,
+                set_cookies: vec![],
+                body: body.to_string(),
+            })
+        }));
+        let session = Session::for_test(Site::Vip);
+        assert_eq!(
+            client
+                .lookup(Site::Vip, &session, "/refused")
+                .expect("網站拒絕不是錯誤"),
+            Lookup::Refused(ServerReply {
+                code: Some(30001),
+                message: Some("活動未開放".to_owned())
+            })
+        );
+        assert!(matches!(
+            client.lookup(Site::Vip, &session, "/no-code"),
+            Err(Error::Stop(_))
+        ));
+        assert!(matches!(
+            client.lookup(Site::Vip, &session, "/list"),
+            Err(Error::Stop(_))
+        ));
+        let Lookup::Data(data) = client.lookup(Site::Vip, &session, "/ok").expect("成功") else {
+            panic!("code 為 0 應回傳資料");
+        };
+        assert_eq!(data["a"], 1);
+        assert!(mock.calls().iter().all(|call| call.method == Method::Get));
     }
 
     #[test]

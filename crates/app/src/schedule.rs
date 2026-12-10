@@ -86,6 +86,7 @@ pub(crate) struct Settings {
     pub autostart: bool,
     pub theme: ThemeMode,
     pub accent: Accent,
+    pub follow_school: bool,
     /// 自動下載並安裝 GitHub Releases 的新版本。
     pub auto_update: bool,
     /// 二週年每日抽獎投入張數（1～5）。
@@ -109,6 +110,8 @@ struct RawSettings {
     theme: ThemeMode,
     #[serde(default, deserialize_with = "known_accent")]
     accent: Accent,
+    #[serde(default)]
+    follow_school: bool,
     #[serde(default = "enabled")]
     auto_update: bool,
     #[serde(default = "max_tickets")]
@@ -145,6 +148,7 @@ impl From<RawSettings> for Settings {
             autostart: raw.autostart,
             theme: raw.theme,
             accent: raw.accent,
+            follow_school: raw.follow_school,
             auto_update: raw.auto_update,
             tickets: raw.tickets.clamp(1, MAX_TICKETS),
             glass: raw.glass,
@@ -202,6 +206,7 @@ impl Default for Settings {
             autostart: false,
             theme: ThemeMode::System,
             accent: Accent::default(),
+            follow_school: false,
             auto_update: true,
             tickets: MAX_TICKETS,
             glass: true,

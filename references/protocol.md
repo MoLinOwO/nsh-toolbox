@@ -17,7 +17,7 @@ Headers：`Origin: https://www.swordofjustice.com`、`Referer: <該活動頁網�
 
 回應 JSON `code == 0` 時，`data` 內含 `aid`、`username`、`channelExtra`，後者帶 `roleId`、`roleName`、`serverId`、`serverName`。
 
-工具把 `serverName` 存成 session 的 `server_name`。舊版保存的 session 沒有這個欄位，`daily` 在登入仍有效時以 `login/info/account` 讀取，伺服器 ID 相符才補上。2026-12-10 實測 `channelExtra` 另有 `jobId`、`level`、`nickname` 等欄位，工具未使用。
+工具把 `serverName` 存成 session 的 `server_name`。舊版保存的 session 沒有這個欄位，`daily` 在登入仍有效時以 `login/info/account` 讀取，伺服器 ID 相符才補上。2026-12-10 實測 `channelExtra` 另有 `jobId`、`level`、`nickname` 等欄位；`level`、`jobId` 為整數，`nickname` 可為空字串，會員名片把它們列為「登入資料」欄位（見[會員名片](#會員名片)）。
 
 **token 本身在 `Set-Cookie` 裡**，不在 JSON body：
 
@@ -174,3 +174,92 @@ benefits 的 --claim 先領活動獎勵，再重讀抽獎狀態，僅在手機�
 寫入前重新確認日期與截止，寫入後重查同日 bet_id>0、ticket_count=5、can_bet=false 且 button_status 為 3/4/5，才回報已確認投入。POST 逾時、回應拒絕或驗證失敗時停止，不重送、不另開瀏覽器投入。這不是跨程序鎖，仍應避免同帳號平行執行。
 
 當日只驗證公開 GET 原始回應與已截止時跳過；環境無可用 session，沒有實際扣券成功紀錄。登入後可投入回應與完整實機流程尚待驗證；投入張數（預設 5、自訂 1～5）、重查、跨日、截止、逾時及先領獎後投入由離線測試覆蓋。Hermes cron 設定沒有修改；排程須使用新版腳本、含 anniversary2026 的有效 store，且在台北時間 16:00 前執行。
+
+## 會員名片
+
+`nsh_benefits_core::member::fetch` 唯讀讀取會員中心的名片、權益與攜友摘要。只用前端會呼叫的 GET 路由，不寫入、不領取；結果不含 account token、roleInfoToken 或 cookie。
+
+### 核對來源與路由
+
+2026-12-10 核對台服會員中心公開前端：[入口頁](https://www.swordofjustice.com/h5/20260424/vip/index.html)載入的 [html0.e36eb4ca.js](https://www.swordofjustice.com/pc/zt/20260421095635/static/js/html0.e36eb4ca.js)（API 模組與 Vuex store）與 [pages-index-index.3f531293.js](https://www.swordofjustice.com/pc/zt/20260421095635/static/js/pages-index-index.3f531293.js)（名片、權益與攜友頁面）。手機版 [vipm](https://www.swordofjustice.com/h5/20260424/vipm/) 的路由表在 [chunk-common.e0a73769.js](https://www.swordofjustice.com/pc/zt/20260421095635/static/js/chunk-common.e0a73769.js)，與 html0 的 32 筆路由完全相同，頁面檔與發佈雜湊（`pubos_hash` 1aab978f）也相同。檔名含版本雜湊，網站更新後需重新核對。
+
+API 根與 [免費福利 API](#免費福利-api) 相同，請求帶 account cookie、Origin、Referer。前端網頁版共 18 條 GET 路由（另有小程式專用的 `/activity/detail`、`/auth/token`）。未登入時，除公開的 `/activity/banners` 與 `/ccc-table-conf/fed-url` 外，這些路由都回 `{"code":20000,"message":"用戶未登入"}`，只用來確認路由存在，沒有嘗試前端以外的路徑。
+
+| 路由（GET） | 用途 | 是否讀取 |
+|---|---|---|
+| `/public/nshm/common_activity_auth/login/info/account` | 共用帳號資訊，核對 aid、roleId、serverId、activityName | 是，必要 |
+| `/activity/vip-card` | 個人名片 | 是，必要 |
+| `/activity/home-page` | 權益、登入里程碑與各項計數 | 是，選用 |
+| `/activity/referral/home` | 攜友首頁：身分、人數、返利總額、抽獎次數、活動時間 | 是，選用 |
+| `/activity/referral/upstream-milestone` | 大神里程碑 | 僅 `is_upstream` 為 true |
+| `/activity/referral/milestone` | 小芽里程碑 | 僅 `my_upstream.is_bound` 為 true |
+| `/activity/gift-pack-info`、`/activity/referral/rebate-summary` | 禮包頁明細、返利逐人明細 | 否：首頁已含權益；返利明細含他人暱稱 |
+| `/activity/referral/my-upstream`、`downstream-list`、`apply/queue`、`my-records`、`role-card`、`peripheral/gift` | 大神與隊員名單、申請紀錄、名片查詢、周邊（含收件資料） | 否：含他人角色名稱與 ID 或收件資料 |
+| `/activity/referral/privilege`、`red-dot`、`/ccc-lottery/luck/record`、`/activity/banners`、`/ccc-table-conf/fed-url` | 特權、紅點、抽獎紀錄、橫幅、設定檔網址 | 否：與名片無關 |
+
+### 身份核對
+
+名片與首頁都沒有 `role_id`。流程先以 `login/info/account` 核對 session 的 aid、roleId、serverId 與 activityName（與福利領取相同的檢查），再讀名片：
+
+- 名片的 `role_name`、`server_name` 與登入資料 `channelExtra.roleName`、`serverName` 兩邊都有值時必須相同，不同就停止並回傳錯誤，不顯示該名片。任一邊沒有該欄位時採用另一邊。
+- 首頁的 `role_name` 與已驗證名稱不同時整份首頁不採用，攜友首頁帶有可比較的數字 `role_id`（0 視為未填）且與 session 不同時整份攜友資料不採用；兩者都以該區的狀態列說明，名片其餘部分照常回傳。
+- `MemberProfile.role_id` 取自已通過核對的 session。session 的 `site` 不是 vip 時不送出任何請求。
+
+### 名片 vip-card
+
+欄位來自擁有者以自己的帳號做的唯讀查詢（只列欄位與型別）：`appellation`、`avatar`、`gang`、`job_name`、`login_days`、`personal_sign`、`rank_badge`、`role_name`、`season_name`、`server_name`、`title`、`vip_level`、`vip_title`；`rank_badge[]` 為 `gameplay_name`、`level_name`、`level`、`sub_level`。型別：`appellation` 是非空文字，`title` 在該帳號是空字串；`login/info/account` 的 `channelExtra.level`、`jobId` 是整數，`nickname` 為空。前端另會讀 `info_items`（每項 `{label, value}`）與 `rank_list`（未顯示）；擁有者列出的欄位不含這兩個。
+
+| 名片欄位 | MemberProfile | 規則 |
+|---|---|---|
+| `role_name` | `role_name` | 見身份核對；沒有時用登入資料的 `roleName` |
+| `server_name` | `server_name` | 同上，登入資料為 `serverName` |
+| `job_name` | `school` | 流派，不轉換 |
+| `gang` | `guild` | 幫會 |
+| `avatar` | `avatar` | 只接受 https 且主機為 `easebar.com` 或其子網域的網址；有帳密、連接埠、空白或反斜線的一律略過。官網把它當 `<img src>`，用在名片與分享圖，工具不下載 |
+| `personal_sign` | `signature` | 去掉遊戲色碼：以 `#` 接英文字母或底線的標籤（`#cffffff`、`#Color_Default` 等），規則與官網前端相同；去完沒有文字就略過 |
+| `vip_title` | `vip_title` | 名片優先，沒有時用首頁的 `vip_title` |
+| `vip_level` | details「會員等級」 | 非負整數 |
+| `login_days` | details「累計登入天數」 | 非負整數 |
+| `appellation` | details「名片稱謂」 | 獨立欄位，不併入 `vip_title` |
+| `title` | details「名片標題」 | 獨立欄位；空字串不呈現 |
+| `info_items[]` | details，名稱用 `label` | 沿用官網分類，內容為 `value` |
+| `season_name` | details「賽季」 | 官網顯示在段位上方 |
+| `rank_badge[]` | details「段位・{gameplay_name}」 | 內容為 `level_name`，並附（等級 `level`，子等級 `sub_level`）；`rank_badge` 為 null 或缺少時，官網顯示「目前階段已過期，請重新登入遊戲獲得最新數據」，改成 details「段位」的狀態列；空陣列不補官網的預設段位 |
+| 登入資料 `level`、`jobId` | details「角色等級（登入資料）」「職業編號（登入資料）」 | 整數，0 視為未填；名稱帶「登入資料」以免與會員等級、流派混淆 |
+| 登入資料 `nickname` | details「暱稱（登入資料）」 | 非空才呈現 |
+
+段位圖示是官網的本機素材：`level` 1–6 對應 `images/duanwei/{level}.png`，`level` 0 且 `sub_level` 2–5 對應 `0_{sub_level}.png`，不是伺服器給的網址，所以不處理。文字欄位一律把空白與控制字元收成單一空格，空字串或超過 256 字視為沒有。
+
+### 權益 home-page
+
+`benefits[]` 欄位為 `gift_type`、`gift_name`、`status`、`claim_time`、`vip_level_name`、`reward_desc`、`rewards`、`next_level_name`、`next_reward_desc`、`next_rewards`；`milestones[]` 為 `login_count`、`reward_desc`、`status`、`rewards`。前端另讀 `vip_level`、`vip_title`、`avatar`、`role_name`、`next_level_name`、`login_count`、`total_benefit_count`、`unlocked_benefit_count`、`claimable_benefit_count` 與 `red_dot_*`；獎勵項目為 `prize_name`、`prize_count`、`prize_icon`。
+
+- 每個禮包一列，名稱為 `gift_name`（沒有時用官網的分類名），內容依序為「類型」（`gift_type`：1 日禮包、2 週禮包、3 月禮包、4 賽季禮包）、「狀態」（1 未解鎖、2 可領取、3 已領取、4 可補領差額，其他數值顯示「狀態碼 N」）、「獎勵」（`名稱×數量` 以「、」相連，沒有清單時用 `reward_desc`）、「解鎖等級」、「上次領取」（台北時間，接受 RFC 3339、秒或毫秒時間戳，2000 年以前與 0 視為沒有紀錄）、「下一級」（`next_level_name` 與下一級獎勵）。`prize_icon` 不收。
+- 每個登入里程碑一列，名稱「登入 N 天獎勵」，內容為狀態（1 未解鎖、2 可領取、3 已領取）與獎勵；前面另有「登入里程碑進度」（`login_count`）與「已解鎖權益」（`unlocked_benefit_count` / `total_benefit_count`）。
+- `claimable` 為禮包狀態 2 或 4 加上里程碑狀態 2 的數量，與領取流程判斷的項目一致，不採用網站的 `claimable_benefit_count`；只有首頁沒有禮包與里程碑清單時，才退回該計數。
+- 官網的「登入好禮」「尊榮閣權益」等卡片是前端寫死的內容，不是 API 資料，不收。
+
+### 攜友 referral
+
+攜友首頁欄位依前端使用情況讀取：`is_upstream`、`my_upstream.is_bound`、`downstream_count`、`rebate_total`、`lottery.remaining`、`now`、`start_time`、`end_time`、`settle_end_time`、`extra_lottery_expire_time`、`role_id`。`invite_code`、`upstream_role_name` 等不收。
+
+| friends 列 | 條件 | 內容 |
+|---|---|---|
+| 本期活動 | 有 `now` 與活動時間 | 尚未開始、進行中、本期已結束（結算期內加註「返利結算中」） |
+| 大神身分、小芽身分 | 欄位為布林值 | 已開啟／未開啟、已綁定大神／未綁定 |
+| 已邀請小芽、我的返利、攜友抽獎次數 | 欄位為非負整數 | `N 人`、返利總額、`餘 N 次` |
+| 大神里程碑進度、大神待領獎勵 | 僅 `is_upstream` 為 true | 目前完成人數／最高階人數與已領取階數；`claimable` 為真且 `claimed` 為假的階段與其門檻 |
+| 返利結算 | 僅 `is_upstream` 為 true | 與官網相同的判斷：`now` 不晚於 `end_time` 為實時累計；之後 `now` 早於 `settle_end_time` 為結算中，否則已結算；附發放日期（台北時間） |
+| 小芽里程碑進度、小芽待領獎勵 | 僅 `my_upstream.is_bound` 為 true | `total_score`／最高階分數與已領取階數；待領階段與其分數門檻 |
+
+里程碑清單：大神每階為 `brought_count`（門檻人數）、`level`、`prize_id`、`claimable`、`claimed`，進度為頂層 `brought_count`；小芽每階為 `required_score`、`milestone`、`prize_id`、`claimable`、`claimed`，進度為頂層 `total_score`，`required_score` 為 0 或缺少的階段官網稱「加入隊伍」。數字缺少時與官網一樣視為 0，`claimable`、`claimed` 用與前端 `!!` 相同的判斷。官網在 `now` 晚於 `end_time` 或 `extra_lottery_expire_time` 後，把未領取的階段一律顯示為「已結束」，所以待領獎勵改為「本期已結束，N 階未領取（官網標示為已結束）」。未參加的身分不送出請求也不加列；獎勵名稱要查另一份設定檔（`prizes-mark`），這裡只列門檻。這些里程碑獎勵不在 `claimable` 內，領取流程也不會領取。
+
+### 選用端點的狀態
+
+首頁與攜友（含里程碑）是選用端點：被網站拒絕（code 非 0）時，以「未取得：網站拒絕（code=…）：訊息」放進該區（benefits 的「權益查詢」、friends 的「攜友查詢」，里程碑為「大神里程碑」「小芽里程碑」）；連線失敗為「未取得：請求失敗（原因）」，回應格式改變為「未取得：…」；名片其餘資料照常回傳。名片與登入資料本身失敗或身份不符才回傳錯誤，網站拒絕時是 `Error::Rejected`，與其他核心流程一致。
+
+### 尚未驗證
+
+- 已以目前綁定角色唯讀確認攜友首頁會回傳活動專用的不透明 role_id，與數字遊戲 UID 格式不同。身分沿用已核對的會員登入；若攜友首頁提供數字 UID 則另外比對。兩種身分的里程碑與結算各狀態以官網欄位及離線測試覆蓋。
+- `info_items`、`rank_list` 不在擁有者列出的名片欄位內，`info_items` 的處理只依前端的使用方式。
+- 首頁的頂層計數與 `claim_time` 的實際型別未逐一確認，兩者都以多種型別容錯解析。
