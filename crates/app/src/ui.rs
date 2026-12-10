@@ -22,6 +22,8 @@ use gpui_kit::{
     px, size,
 };
 use nsh_benefits_core::WindowState;
+#[cfg(any(windows, test))]
+use std::path::{Path, PathBuf};
 use std::{sync::Arc, time::Duration};
 use tray_icon::{
     Icon, TrayIconBuilder,
@@ -64,6 +66,19 @@ impl Page {
 
 /// 左側欄寬度；內嵌瀏覽器貼在它右邊。
 const SIDEBAR: f32 = 196.;
+
+#[cfg(any(windows, test))]
+fn numeric_uid(uid: Option<&str>) -> Option<&str> {
+    uid.filter(|uid| !uid.is_empty() && uid.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(any(windows, test))]
+fn topup_webview_data(profile: &Path, uid: Option<&str>) -> PathBuf {
+    match numeric_uid(uid) {
+        Some(uid) => profile.with_file_name(format!("webview-{uid}")),
+        None => profile.with_file_name("webview-unbound"),
+    }
+}
 
 struct Dashboard {
     runtime: Arc<Runtime>,
@@ -245,7 +260,7 @@ impl Dashboard {
                         "開啟貼文",
                         false,
                         true,
-                        move |_, _, cx| cx.open_url(&link),
+                        cx.listener(move |this, _, window, cx| this.open_page(&link, window, cx)),
                     ))
                 })
                 .when(copied, |d| {
@@ -329,44 +344,71 @@ impl Dashboard {
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         #[cfg(windows)]
-        if page == Page::Topup && self.browser.is_none() {
-            let uid = self.runtime.model().account.uid.clone();
-            match crate::browser::Browser::new(
-                window,
-                self.runtime.paths.profile.with_file_name("webview"),
-                uid.as_deref(),
-                crate::browser::content(window, SIDEBAR),
-            ) {
-                Ok(browser) => {
-                    self.browser = Some(browser);
-                    self.browser_error = None;
-                    // 移除被關閉的分頁、更新分頁標題。
-                    self._poll = Some(cx.spawn_in(window, async move |this, cx| {
-                        loop {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(150))
-                                .await;
-                            let alive = this.update_in(cx, |this: &mut Dashboard, _, cx| {
-                                if this.browser.as_mut().is_some_and(|b| b.poll()) {
-                                    cx.notify();
+        if page == Page::Topup {
+            let account_uid = self.runtime.model().account.uid.clone();
+            let uid = numeric_uid(account_uid.as_deref());
+            let browser_matches = self
+                .browser
+                .as_ref()
+                .is_some_and(|browser| browser.uid() == uid);
+            if !browser_matches {
+                // 先釋放舊 WebContext，避免不同 UID 共用登入狀態或鎖定資料目錄。
+                self.browser = None;
+                match crate::browser::Browser::new(
+                    window,
+                    topup_webview_data(&self.runtime.paths.profile, uid),
+                    uid,
+                    crate::browser::content(window, SIDEBAR),
+                ) {
+                    Ok(browser) => {
+                        self.browser = Some(browser);
+                        self.browser_error = None;
+                        // 移除被關閉的分頁、更新分頁標題。
+                        self._poll = Some(cx.spawn_in(window, async move |this, cx| {
+                            loop {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(150))
+                                    .await;
+                                let alive = this.update_in(cx, |this: &mut Dashboard, _, cx| {
+                                    if this.browser.as_mut().is_some_and(|b| b.poll()) {
+                                        cx.notify();
+                                    }
+                                });
+                                if alive.is_err() {
+                                    break;
                                 }
-                            });
-                            if alive.is_err() {
-                                break;
                             }
-                        }
-                    }));
-                }
-                Err(e) => {
-                    self.browser_error = Some(format!(
-                        "無法啟動內嵌瀏覽器，請確認已安裝 Microsoft Edge WebView2 執行階段：{e:#}"
-                    ));
+                        }));
+                    }
+                    Err(e) => {
+                        self.browser_error = Some(format!(
+                            "無法啟動內嵌瀏覽器，請確認已安裝 Microsoft Edge WebView2 執行階段：{e:#}"
+                        ));
+                    }
                 }
             }
         }
         #[cfg(not(windows))]
         let _ = window;
         cx.notify();
+    }
+
+    /// 在儲值中心的內嵌瀏覽器開新分頁顯示網頁。無法內嵌時（Linux，或 WebView2 無法啟動）
+    /// 才交給系統瀏覽器。
+    pub(super) fn open_page(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        {
+            self.show(Page::Topup, window, cx);
+            if let Some(browser) = &mut self.browser {
+                match browser.open(url) {
+                    Ok(()) => return,
+                    Err(e) => eprintln!("無法在內嵌瀏覽器開啟分頁：{e}"),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = window;
+        cx.open_url(url);
     }
 
     /// 儲值中心頁無法內嵌時的替代內容：改用系統瀏覽器開啟。
@@ -442,65 +484,6 @@ impl Dashboard {
                 false,
                 !m.busy && !m.binding,
             ));
-        let a = &m.account;
-        let now = chrono::Utc::now();
-        let account = card(p, "帳號")
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(a.role.clone().unwrap_or_else(|| "尚未綁定角色".into())),
-            )
-            .when_some(a.uid.clone(), |d, uid| {
-                d.child(
-                    div()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child(format!("角色 UID　{uid}")),
-                )
-            })
-            .when_some(a.server.clone(), |d, server| {
-                d.child(
-                    div()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child(format!("伺服器　{server}")),
-                )
-            })
-            .when_some(a.expires, |d, expires| {
-                let days = (expires.with_timezone(&chrono::Utc) - now).num_days();
-                let left = if days < 0 {
-                    "已過期".to_owned()
-                } else {
-                    format!("剩 {days} 天")
-                };
-                d.child(
-                    div()
-                        .text_sm()
-                        .text_color(if days < 3 { p.warn } else { p.muted })
-                        .child(format!(
-                            "憑證到期　{}（{left}）",
-                            expires.format("%m-%d %H:%M")
-                        )),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(a.sites.iter().map(|(name, saved)| {
-                        if *saved {
-                            chip(format!("✓ {name}"), p.good, p.good_soft)
-                        } else {
-                            chip(format!("未綁定 {name}"), p.muted, p.neutral_soft)
-                        }
-                    })),
-            )
-            .when_some(a.error.clone(), |d, e| {
-                d.child(div().text_sm().text_color(p.warn).child(e))
-            });
-
         let now = chrono::Utc::now().fixed_offset();
         let today = card(p, "今日任務").children(m.ordered_tasks().into_iter().map(|task| {
             let job = task.job;
@@ -603,8 +586,7 @@ impl Dashboard {
                             .flex_col()
                             .gap_4()
                             .child(self.code_card(m, p, cx))
-                            .child(self.topup_card(p, cx))
-                            .when(self.card_open && bound, |d| d.child(account)),
+                            .child(self.topup_card(p, cx)),
                     ),
             )
     }
@@ -897,4 +879,31 @@ pub(crate) fn show_error(message: String) {
             cx.quit();
         }
     });
+}
+
+#[cfg(test)]
+mod topup_browser_tests {
+    use super::topup_webview_data;
+    use std::path::Path;
+
+    #[test]
+    fn webview_data_is_isolated_by_ascii_numeric_uid() {
+        let profile = Path::new("profile/session.json");
+        assert_eq!(
+            topup_webview_data(profile, Some("123456")),
+            Path::new("profile/webview-123456")
+        );
+        assert_ne!(
+            topup_webview_data(profile, Some("123456")),
+            topup_webview_data(profile, Some("654321"))
+        );
+        assert_eq!(
+            topup_webview_data(profile, Some("../outside")),
+            Path::new("profile/webview-unbound")
+        );
+        assert_eq!(
+            topup_webview_data(profile, Some("１２３")),
+            Path::new("profile/webview-unbound")
+        );
+    }
 }

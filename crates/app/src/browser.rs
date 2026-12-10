@@ -88,34 +88,8 @@ pub(crate) fn content(window: &Window, left: f32) -> Rect {
 /// 儲值頁的自動登入：切到「角色ID登入」、填入 UID、勾選同意書並按登入。
 /// 已登入時不動作；同一個分頁只嘗試一次，使用者登出後不會再自動登入。
 fn auto_login(uid: &str) -> String {
-    let uid = serde_json::Value::from(uid).to_string();
-    format!(
-        r#"(() => {{
-  const uid = {uid};
-  if (location.hostname !== 'pay.envoygames.tw' || !location.pathname.includes('/nsh')) return;
-  const key = 'nsh-toolbox-auto-login';
-  if (sessionStorage.getItem(key)) return;
-  const loggedIn = () => [...document.querySelectorAll('button, a')]
-    .some(e => e.innerText.replace(/\s/g, '') === '登出');
-  let tries = 0;
-  const timer = setInterval(() => {{
-    if (++tries > 80 || loggedIn()) return clearInterval(timer);
-    const tab = document.querySelector('.roleid-tab-item');
-    if (tab && !tab.classList.contains('active')) return tab.click();
-    const input = document.querySelector('input[placeholder="請輸入角色ID"]');
-    const button = document.querySelector('button.userid-login-btn');
-    if (!input || !button) return;
-    clearInterval(timer);
-    sessionStorage.setItem(key, '1');
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, uid);
-    input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    const consent = [...document.querySelectorAll('input.bui-checkbox-input')]
-      .find(c => (c.closest('label, div') || {{}}).innerText?.includes('同意'));
-    if (consent && !consent.checked) consent.click();
-    setTimeout(() => button.click(), 200);
-  }}, 250);
-}})();"#
-    )
+    include_str!("topup_login.js")
+        .replace("__BOUND_UID__", &serde_json::Value::from(uid).to_string())
 }
 
 /// 事件處理器在 WebView2 的訊息迴圈執行；分頁狀態正被使用時略過這次更新。
@@ -290,6 +264,8 @@ fn icon_button(
 }
 
 pub(crate) struct Browser {
+    uid: Option<String>,
+    parent: Parent,
     tabs: Shared,
     /// 已套用到 WebView 的位置、目前分頁、分頁數與是否顯示；有變動才呼叫 Win32。
     applied: Option<(Rect, usize, usize, bool)>,
@@ -298,7 +274,7 @@ pub(crate) struct Browser {
     /// 上次畫分頁列時是否顯示了捲動箭頭；與實際版面不同時要重畫。
     arrows: Cell<bool>,
     glyphs: Glyphs,
-    _context: WebContext,
+    context: WebContext,
 }
 
 impl Browser {
@@ -315,13 +291,27 @@ impl Browser {
         let builder = WebViewBuilder::new_with_web_context(&mut context).with_url(codes::TOPUP);
         open_tab(&tabs, parent, builder)?;
         Ok(Self {
+            uid: uid.map(str::to_owned),
+            parent,
             tabs,
             applied: None,
             strip: ScrollHandle::new(),
             arrows: Cell::new(false),
             glyphs: Glyphs::detect(window),
-            _context: context,
+            context,
         })
+    }
+
+    /// 開新分頁載入網址並切換過去；與儲值頁共用同一份登入資料。
+    pub fn open(&mut self, url: &str) -> Result<()> {
+        let builder = WebViewBuilder::new_with_web_context(&mut self.context).with_url(url);
+        open_tab(&self.tabs, self.parent, builder)?;
+        Ok(())
+    }
+
+    /// 建立此瀏覽器時使用的角色 UID。
+    pub fn uid(&self) -> Option<&str> {
+        self.uid.as_deref()
     }
 
     /// 移除使用者關閉或已被網頁關閉的分頁；分頁列需要重繪時回傳 true。

@@ -1,8 +1,9 @@
 //! 總覽頁的會員名片與新手引導。
 //!
-//! 縮圖顯示目前角色、福利與攜友摘要；展開後列出名片的全部欄位，並可選擇內容匯出成 SVG。
-//! UID 與幫會屬於敏感資料：匯出時各自獨立開關、預設不匯出，明細裡名稱像 UID 或幫會的列
-//! 也不會夾帶出去。頭像一律使用本機快取的圖片，介面不會自己連線載入頭像網址。
+//! 縮圖顯示角色身分（伺服器、幫會、UID）、福利與攜友摘要。展開後依角色資料、會員福利、
+//! 攜友活動與登入狀態分組，名片上方已顯示的欄位不再重複；官網的禮包說明拆成狀態與說明，
+//! 登入里程碑合併成一列。匯出 SVG 使用同一份整理後的內容。頭像一律使用本機快取的圖片，
+//! 介面不會自己連線載入頭像網址。
 use super::{Dashboard, banner, button, chip, pressable, tone};
 use crate::{
     card_export,
@@ -28,13 +29,12 @@ const PREVIEW: usize = 3;
 const LIST_LIMIT: usize = 200;
 /// 匯出時每個清單最多列出的項目數（與核心名片明細的列數上限相同）。
 const EXPORT_LIMIT: usize = 64;
-/// 取代敏感資料的遮蔽字串。
-const MASK: &str = "＊＊＊";
-/// 太短的 UID 或幫會名稱無法在其他文字中可靠辨認，不做遮蔽，只靠欄位名稱分流。
-const MIN_UID: usize = 4;
-const MIN_GUILD: usize = 2;
+/// 明細名稱後面標示資料來源的字樣，畫面上不需要。
+const LOGIN_SOURCE: &str = "（登入資料）";
+/// 不列出的明細：職業編號只是流派的代碼，流派已顯示在名片上方。
+const HIDDEN_DETAILS: [&str; 1] = ["職業編號"];
 
-/// 匯出名片時可以勾選的內容；UID 與幫會是敏感資料，各自獨立開關。
+/// 匯出名片時可以勾選的內容；伺服器、幫會、UID、流派與會員稱號一律匯出。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
     Avatar,
@@ -42,19 +42,16 @@ enum Part {
     Details,
     Benefits,
     Friends,
-    Uid,
-    Guild,
 }
 
 impl Part {
-    const GENERAL: [Self; 5] = [
+    const ALL: [Self; 5] = [
         Self::Avatar,
         Self::Signature,
         Self::Details,
         Self::Benefits,
         Self::Friends,
     ];
-    const SENSITIVE: [Self; 2] = [Self::Uid, Self::Guild];
 
     fn id(self) -> &'static str {
         match self {
@@ -63,32 +60,16 @@ impl Part {
             Self::Details => "export-details",
             Self::Benefits => "export-benefits",
             Self::Friends => "export-friends",
-            Self::Uid => "export-uid",
-            Self::Guild => "export-guild",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Avatar => "角色頭像",
-            Self::Signature => "個性簽名",
-            Self::Details => "其他資料",
+            Self::Avatar => "頭像",
+            Self::Signature => "簽名",
+            Self::Details => "角色資料",
             Self::Benefits => "會員福利",
-            Self::Friends => "攜友摘要",
-            Self::Uid => "角色 UID",
-            Self::Guild => "幫會",
-        }
-    }
-
-    fn hint(self) -> &'static str {
-        match self {
-            Self::Avatar => "內嵌已驗證、保存在本機的頭像圖片",
-            Self::Signature => "名片上的簽名文字",
-            Self::Details => "會員等級、累計登入天數、賽季與段位等",
-            Self::Benefits => "福利名稱與領取狀態",
-            Self::Friends => "攜友活動的摘要",
-            Self::Uid => "可用來辨識你的角色，分享前請確認",
-            Self::Guild => "所屬幫會名稱",
+            Self::Friends => "攜友活動",
         }
     }
 }
@@ -100,12 +81,9 @@ struct Options {
     details: bool,
     benefits: bool,
     friends: bool,
-    uid: bool,
-    guild: bool,
 }
 
 impl Default for Options {
-    /// 一般資料預設都匯出；UID 與幫會要自己開啟。
     fn default() -> Self {
         Self {
             avatar: true,
@@ -113,8 +91,6 @@ impl Default for Options {
             details: true,
             benefits: true,
             friends: true,
-            uid: false,
-            guild: false,
         }
     }
 }
@@ -127,8 +103,6 @@ impl Options {
             Part::Details => self.details,
             Part::Benefits => self.benefits,
             Part::Friends => self.friends,
-            Part::Uid => self.uid,
-            Part::Guild => self.guild,
         }
     }
 
@@ -139,8 +113,6 @@ impl Options {
             Part::Details => &mut self.details,
             Part::Benefits => &mut self.benefits,
             Part::Friends => &mut self.friends,
-            Part::Uid => &mut self.uid,
-            Part::Guild => &mut self.guild,
         };
         *flag = !*flag;
     }
@@ -214,115 +186,239 @@ fn accent_of(school: &str) -> Option<Accent> {
     Accent::all().find(|accent| accent.label() == school.trim())
 }
 
-/// 明細列的名稱是不是在講 UID 或幫會；這類資料只走各自的開關。
-fn kind(label: &str) -> Option<Part> {
-    let label = label.to_lowercase();
-    let has = |words: &[&str]| words.iter().any(|word| label.contains(*word));
-    if label == "id"
-        || has(&[
-            "uid",
-            "角色id",
-            "角色 id",
-            "角色編號",
-            "角色编号",
-            "玩家id",
-            "玩家 id",
-        ])
-    {
-        Some(Part::Uid)
-    } else if has(&[
-        "幫會", "帮会", "公會", "公会", "工會", "幫派", "帮派", "guild",
-    ]) {
-        Some(Part::Guild)
-    } else {
-        None
+/// 一項會員福利：名稱、領取狀態與其餘說明（獎勵、解鎖等級、上次領取、下一級）。
+#[derive(Debug, PartialEq, Eq)]
+struct Benefit {
+    label: String,
+    status: Option<String>,
+    notes: Vec<String>,
+}
+
+impl Benefit {
+    /// 核心把福利寫成「名稱：內容」並以分號相連。「類型」與福利名稱相同時省略，
+    /// 不是這種格式的內容整段當作說明。
+    fn parse(label: &str, value: &str) -> Self {
+        let mut status = None;
+        let mut notes = Vec::new();
+        for part in value.split('；').filter(|part| !part.is_empty()) {
+            match part.split_once('：') {
+                Some(("狀態", state)) => status = Some(state.to_owned()),
+                Some(("類型", kind)) if kind == label => {}
+                _ => notes.push(part.to_owned()),
+            }
+        }
+        Self {
+            label: label.to_owned(),
+            status,
+            notes,
+        }
+    }
+
+    /// 單行文字：狀態在前，說明在後。
+    fn line(&self) -> String {
+        self.status
+            .iter()
+            .chain(&self.notes)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("；")
+    }
+
+    /// 摘要只放狀態；沒有狀態時用第一項說明。
+    fn brief(&self) -> String {
+        self.status
+            .clone()
+            .or_else(|| self.notes.first().cloned())
+            .unwrap_or_default()
+    }
+
+    fn reward(&self) -> Option<&str> {
+        self.notes
+            .iter()
+            .find_map(|note| note.strip_prefix("獎勵："))
     }
 }
 
-fn pairs(items: &[(String, String)], general_only: bool) -> Vec<(&str, &str)> {
-    items
-        .iter()
-        .filter(|(label, _)| !general_only || kind(label).is_none())
-        .map(|(label, value)| (label.as_str(), value.as_str()))
-        .collect()
+/// 「登入 N 天獎勵」的天數。
+fn login_days(label: &str) -> Option<u64> {
+    label
+        .strip_prefix("登入 ")?
+        .strip_suffix(" 天獎勵")?
+        .parse()
+        .ok()
+}
+
+/// 登入里程碑合併成一列：已領數量、可領的天數與下一個獎勵。
+fn milestone_summary(items: &[(u64, Benefit)]) -> Benefit {
+    let describe = |days: u64, item: &Benefit| match item.reward() {
+        Some(reward) => format!("{days} 天（{reward}）"),
+        None => format!("{days} 天"),
+    };
+    let with = |state: &'static str| {
+        items
+            .iter()
+            .filter(move |(_, item)| item.status.as_deref() == Some(state))
+    };
+    let claimed = with("已領取").count();
+    let ready: Vec<String> = with("可領取")
+        .map(|(days, item)| describe(*days, item))
+        .collect();
+    let mut notes = Vec::new();
+    if !ready.is_empty() {
+        notes.push(format!("可領取：{}", ready.join("、")));
+    }
+    if let Some((days, item)) = with("未解鎖").next() {
+        notes.push(format!("下一個：{}", describe(*days, item)));
+    }
+    Benefit {
+        label: "登入獎勵".to_owned(),
+        status: Some(if ready.is_empty() {
+            format!("已領 {claimed} / {}", items.len())
+        } else {
+            "可領取".to_owned()
+        }),
+        notes,
+    }
+}
+
+/// 福利狀態的顏色：可領取提醒、已領取完成，其他中性。
+fn status_tone(status: &str) -> Tone {
+    if status.starts_with('可') {
+        Tone::Warn
+    } else if status == "已領取" {
+        Tone::Good
+    } else {
+        Tone::Neutral
+    }
 }
 
 /// 把清單加進匯出列；超過上限的部分以一列說明取代。
-fn push(put: &mut impl FnMut(&str, &str), title: &str, prefix: &str, items: &[(&str, &str)]) {
-    for (label, value) in items.iter().take(EXPORT_LIMIT) {
-        put(&format!("{prefix}{label}"), value);
-    }
-    if items.len() > EXPORT_LIMIT {
-        put(
-            title,
-            &format!("另有 {} 項未列出", items.len() - EXPORT_LIMIT),
-        );
+fn push_list(
+    rows: &mut Vec<(String, String)>,
+    title: &str,
+    prefix: &str,
+    items: Vec<(String, String)>,
+) {
+    let extra = items.len().saturating_sub(EXPORT_LIMIT);
+    rows.extend(
+        items
+            .into_iter()
+            .take(EXPORT_LIMIT)
+            .map(|(label, value)| (format!("{prefix}{label}"), value)),
+    );
+    if extra > 0 {
+        rows.push((title.to_owned(), format!("另有 {extra} 項未列出")));
     }
 }
 
 impl Card<'_> {
-    /// 匯出的列，順序固定：一般資料、清單，最後才是各自獨立的 UID 與幫會。
-    ///
-    /// 明細裡名稱像 UID 或幫會的列不會放進一般列。沒開啟對應開關時，這兩個值在其他欄位
-    /// （簽名、明細、清單）裡出現也會被遮蔽，關閉的敏感資料不會從別處夾帶出去。
-    fn rows(&self, options: Options) -> Vec<(String, String)> {
-        let stored = |part: Part| {
-            self.details
-                .iter()
-                .find(|(label, value)| kind(label) == Some(part) && !value.trim().is_empty())
-                .map(|(_, value)| value.trim())
-        };
-        let uid = self.uid.or_else(|| stored(Part::Uid));
-        let guild = self.guild.or_else(|| stored(Part::Guild));
-        let hidden: Vec<&str> = [
-            uid.filter(|s| !options.uid && s.chars().count() >= MIN_UID),
-            guild.filter(|s| !options.guild && s.chars().count() >= MIN_GUILD),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+    fn detail(&self, label: &str) -> Option<&str> {
+        self.details
+            .iter()
+            .find(|(name, _)| name == label)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// 角色資料：不重複名片上方的幫會與 UID，會員等級併入下一級，累計登入加上單位，
+    /// 段位去掉官網內部的等級數字。
+    fn role_rows(&self) -> Vec<(String, String)> {
+        let level = self.detail("會員等級");
+        let next = self.detail("下一會員等級");
+        self.details
+            .iter()
+            .filter_map(|(label, value)| {
+                let label = label.strip_suffix(LOGIN_SOURCE).unwrap_or(label);
+                let shown = [self.uid, self.guild].contains(&Some(value.as_str()));
+                if shown
+                    || HIDDEN_DETAILS.contains(&label)
+                    || (label == "下一會員等級" && level.is_some())
+                {
+                    return None;
+                }
+                let (label, value) = match label {
+                    "會員等級" => (
+                        label,
+                        match next {
+                            Some(next) => format!("{value} 級，下一級：{next}"),
+                            None => format!("{value} 級"),
+                        },
+                    ),
+                    "累計登入天數" => ("累計登入", format!("{value} 天")),
+                    _ if label.starts_with("段位") => (
+                        label,
+                        value
+                            .split_once('（')
+                            .filter(|(_, rest)| {
+                                rest.starts_with("等級") || rest.starts_with("子等級")
+                            })
+                            .map_or(value.as_str(), |(name, _)| name)
+                            .to_owned(),
+                    ),
+                    _ => (label, value.clone()),
+                };
+                Some((label.to_owned(), value))
+            })
+            .collect()
+    }
+
+    /// 會員福利：禮包拆成狀態與說明，登入里程碑合併成一列。角色資料已有累計登入天數時，
+    /// 不再列出相同的里程碑進度。
+    fn benefit_rows(&self) -> Vec<Benefit> {
+        let counted = self.detail("累計登入天數").is_some();
         let mut rows = Vec::new();
-        let mut put = |label: &str, value: &str| {
-            let value = hidden
-                .iter()
-                .fold(value.to_owned(), |acc, secret| acc.replace(*secret, MASK));
-            rows.push((label.to_owned(), value));
-        };
-        for (label, value) in [
-            ("伺服器", self.server),
-            ("流派", self.school),
-            ("會員稱號", self.title),
-        ] {
-            if let Some(value) = value {
-                put(label, value);
+        let mut milestones = Vec::new();
+        for (label, value) in self.benefits {
+            if counted && label == "登入里程碑進度" {
+                continue;
+            }
+            let item = Benefit::parse(label, value);
+            match login_days(label) {
+                Some(days) => milestones.push((days, item)),
+                None => rows.push(item),
             }
         }
+        if !milestones.is_empty() {
+            rows.push(milestone_summary(&milestones));
+        }
+        rows
+    }
+
+    /// 匯出的列：角色身分在前，再依勾選加入簽名、角色資料、會員福利與攜友活動。
+    fn rows(&self, options: Options) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = [
+            ("伺服器", self.server),
+            ("幫會", self.guild),
+            ("角色 UID", self.uid),
+            ("流派", self.school),
+            ("會員稱號", self.title),
+        ]
+        .into_iter()
+        .filter_map(|(label, value)| Some((label.to_owned(), value?.to_owned())))
+        .collect();
         if let Some(n) = self.claimable {
-            put("可領取福利", &format!("{n} 項"));
+            rows.push(("可領取福利".to_owned(), format!("{n} 項")));
         }
         if options.signature
             && let Some(signature) = self.signature
         {
-            put("簽名", signature);
+            rows.push(("簽名".to_owned(), signature.to_owned()));
         }
         if options.details {
-            push(&mut put, "其他資料", "", &pairs(self.details, true));
+            push_list(&mut rows, "角色資料", "", self.role_rows());
         }
         if options.benefits {
-            push(&mut put, "會員福利", "福利・", &pairs(self.benefits, false));
+            let items = self
+                .benefit_rows()
+                .into_iter()
+                .map(|item| {
+                    let line = item.line();
+                    (item.label, line)
+                })
+                .collect();
+            push_list(&mut rows, "會員福利", "福利・", items);
         }
         if options.friends {
-            push(&mut put, "攜友摘要", "攜友・", &pairs(self.friends, false));
-        }
-        if options.uid
-            && let Some(uid) = uid
-        {
-            put("角色 UID", uid);
-        }
-        if options.guild
-            && let Some(guild) = guild
-        {
-            put("幫會", guild);
+            push_list(&mut rows, "攜友活動", "攜友・", self.friends.to_vec());
         }
         rows
     }
@@ -378,69 +474,6 @@ fn updated_at(updated: DateTime<FixedOffset>) -> String {
         "{}（{ago}）",
         updated.with_timezone(&taipei()).format("%m-%d %H:%M")
     )
-}
-
-/// 一整列可點的開關；與設定頁的開關外觀相同，但點擊動作與說明文字都可以自訂。
-fn toggle(
-    p: &Palette,
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    hint: impl Into<SharedString>,
-    on: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let id = id.into();
-    let label = label.into();
-    let (track, knob) = if on {
-        (p.accent, p.on_accent)
-    } else {
-        (p.border, p.surface)
-    };
-    let focus = p.accent;
-    let hover = p.hover;
-    div()
-        .id(id.clone())
-        .role(Role::Switch)
-        .aria_label(label.clone())
-        .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .accessibility_id(id)
-        .focusable()
-        .tab_stop(true)
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .border_1()
-        .border_color(gpui_kit::transparent_black())
-        .hover(move |s| s.bg(hover))
-        .focus(move |s| s.border_color(focus))
-        .on_click(on_click)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().text_sm().child(label))
-                .child(div().text_xs().text_color(p.muted).child(hint.into())),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .w(px(38.))
-                .h(px(22.))
-                .p(px(3.))
-                .rounded_full()
-                .bg(track)
-                .when(on, |d| d.justify_end())
-                .child(div().size(px(16.)).rounded_full().bg(knob)),
-        )
 }
 
 /// 文字旁邊的小按鈕（複製、在資料夾中顯示）。
@@ -550,26 +583,23 @@ fn summary(
                 .items_center()
                 .gap_2()
                 .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
-                .when(!items.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(format!("{} 項", items.len())),
-                    )
-                })
                 .children(badge),
         )
         .when(items.is_empty(), |d| {
             d.child(div().text_xs().text_color(p.muted).child("沒有資料"))
         })
         .children(items.iter().take(PREVIEW).map(|(name, value)| {
-            let line = if value.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}　{value}")
-            };
-            div().text_xs().text_color(p.muted).truncate().child(line)
+            div()
+                .flex()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(p.muted)
+                        .child(name.clone()),
+                )
+                .child(div().min_w_0().truncate().child(value.clone()))
         }))
         .when(items.len() > PREVIEW, |d| {
             d.child(
@@ -582,6 +612,14 @@ fn summary(
 }
 
 fn summaries(p: &Palette, card: &Card<'_>) -> Div {
+    let benefits: Vec<_> = card
+        .benefit_rows()
+        .into_iter()
+        .map(|item| {
+            let brief = item.brief();
+            (item.label, brief)
+        })
+        .collect();
     div()
         .flex()
         .flex_wrap()
@@ -589,80 +627,138 @@ fn summaries(p: &Palette, card: &Card<'_>) -> Div {
         .child(summary(
             p,
             "會員福利",
-            card.benefits,
+            &benefits,
             card.claimable.map(|n| claimable_chip(p, n)),
         ))
-        .child(summary(p, "攜友摘要", card.friends, None))
+        .child(summary(p, "攜友活動", card.friends, None))
 }
 
-/// 展開檢視的一個欄位：名稱在左、內容在右，窄視窗時內容換到下一行。
-fn field(p: &Palette, label: &'static str, value: Div) -> Div {
+fn heading(title: &'static str) -> Div {
+    div()
+        .pb_1()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title)
+}
+
+/// 展開檢視的一列：名稱在左、內容在右，窄視窗時內容換到下一行。
+fn field(p: &Palette, label: impl Into<SharedString>, value: Div) -> Div {
     div()
         .flex()
         .flex_wrap()
         .gap_2()
-        .py_1()
+        .py_1p5()
         .border_b_1()
         .border_color(p.border)
         .child(
             div()
-                .w(px(88.))
+                .w(px(104.))
                 .flex_shrink_0()
                 .text_sm()
                 .text_color(p.muted)
-                .child(label),
+                .child(label.into()),
         )
-        .child(div().flex_1().min_w(px(140.)).text_sm().child(value))
+        .child(div().flex_1().min_w(px(160.)).text_sm().child(value))
 }
 
-/// 展開檢視的清單：標題與筆數，每項一列。
-fn list_section(p: &Palette, title: &'static str, items: &[(String, String)]) -> Div {
+fn empty(p: &Palette) -> Div {
+    div().py_1().text_sm().text_color(p.muted).child("沒有資料")
+}
+
+fn more(p: &Palette, len: usize) -> Option<Div> {
+    (len > LIST_LIMIT).then(|| {
+        div()
+            .py_1()
+            .text_sm()
+            .text_color(p.muted)
+            .child(format!("…另有 {} 項", len - LIST_LIMIT))
+    })
+}
+
+/// 展開檢視的一組資料：標題，每項一列。
+fn section(p: &Palette, title: &'static str, rows: &[(String, String)]) -> Div {
     div()
         .flex()
         .flex_col()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .pb_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .child(format!("{} 項", items.len())),
-                ),
+        .child(heading(title))
+        .when(rows.is_empty(), |d| d.child(empty(p)))
+        .children(
+            rows.iter()
+                .take(LIST_LIMIT)
+                .map(|(label, value)| field(p, label.clone(), div().child(value.clone()))),
         )
-        .when(items.is_empty(), |d| {
-            d.child(div().text_sm().text_color(p.muted).child("沒有資料"))
-        })
-        .children(items.iter().take(LIST_LIMIT).map(|(name, value)| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .py_1()
-                .border_b_1()
-                .border_color(p.border)
-                .text_sm()
-                .child(div().flex_1().min_w(px(120.)).child(name.clone()))
-                .when(!value.is_empty(), |d| {
-                    d.child(div().text_color(p.muted).child(value.clone()))
-                })
-        }))
-        .when(items.len() > LIST_LIMIT, |d| {
-            d.child(
+        .children(more(p, rows.len()))
+}
+
+/// 會員福利：狀態以標籤顯示，獎勵、下一級等說明列在下方。
+fn benefit_section(p: &Palette, items: &[Benefit]) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .child(heading("會員福利"))
+        .when(items.is_empty(), |d| d.child(empty(p)))
+        .children(items.iter().take(LIST_LIMIT).map(|item| {
+            let quiet = item.status.is_some();
+            let status = item.status.as_ref().map(|status| {
+                let (fg, bg) = tone(p, status_tone(status));
+                chip(status.clone(), fg, bg)
+            });
+            field(
+                p,
+                item.label.clone(),
                 div()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child(format!("…另有 {} 項", items.len() - LIST_LIMIT)),
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_1()
+                    .children(status)
+                    .children(item.notes.iter().map(|note| {
+                        div()
+                            .when(quiet, |d| d.text_xs().text_color(p.muted))
+                            .child(note.clone())
+                    })),
             )
+        }))
+        .children(more(p, items.len()))
+}
+
+/// 登入狀態：憑證的到期時間與各活動的綁定情況。
+fn login_section(m: &Model, p: &Palette) -> Div {
+    let account = &m.account;
+    let expiry = account.expires.map(|expires| {
+        let days = (expires.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_days();
+        let left = if days < 0 {
+            "已過期".to_owned()
+        } else {
+            format!("剩 {days} 天")
+        };
+        field(
+            p,
+            "憑證到期",
+            div()
+                .when(days < 3, |d| d.text_color(p.warn))
+                .child(format!("{}（{left}）", expires.format("%m-%d %H:%M"))),
+        )
+    });
+    let sites = div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .children(account.sites.iter().map(|(name, saved)| {
+            if *saved {
+                chip(format!("✓ {name}"), p.good, p.good_soft)
+            } else {
+                chip(format!("未綁定 {name}"), p.muted, p.neutral_soft)
+            }
+        }));
+    div()
+        .flex()
+        .flex_col()
+        .child(heading("登入狀態"))
+        .children(expiry)
+        .child(field(p, "活動綁定", sites))
+        .when_some(account.error.clone(), |d, e| {
+            d.child(div().py_1().text_sm().text_color(p.warn).child(e))
         })
 }
 
@@ -824,7 +920,7 @@ impl Dashboard {
             )
     }
 
-    /// 目前角色的會員名片：縮圖、摘要、更新與主題配合；展開後是完整內容與匯出。
+    /// 目前角色的會員名片：縮圖與摘要；展開後是分組的完整內容與匯出。
     fn role_card(&self, m: &Model, p: &Palette, cx: &Context<Self>) -> Div {
         let accent = m.effective_accent();
         let shown = current(m);
@@ -852,12 +948,11 @@ impl Dashboard {
             .border_1()
             .border_color(p.border)
             .children(art)
-            .child(self.card_header(p, shown.is_some(), cx))
+            .child(self.card_header(m, p, shown.is_some()))
             .child(self.identity(m, p, shown.as_ref(), accent, cx))
             .children(shown.as_ref().map(|card| summaries(p, card)))
-            .child(self.card_notes(m, p, stale, shown.is_some()))
-            .child(self.card_actions(m, p))
-            .children(self.follow_school(m, p, shown.as_ref()))
+            .child(self.card_notes(m, p, stale))
+            .child(self.card_footer(p, shown.is_some(), cx))
             .children(
                 shown
                     .as_ref()
@@ -866,8 +961,8 @@ impl Dashboard {
             )
     }
 
-    fn card_header(&self, p: &Palette, has_card: bool, cx: &Context<Self>) -> Div {
-        let open = self.card_open && has_card;
+    /// 標題列：最近更新時間與「更新名片」。
+    fn card_header(&self, m: &Model, p: &Palette, has_card: bool) -> Div {
         div()
             .flex()
             .flex_wrap()
@@ -881,25 +976,26 @@ impl Dashboard {
                     .text_color(p.muted)
                     .child("會員名片"),
             )
-            .when(has_card, |d| {
+            .when_some(m.profile_updated.filter(|_| has_card), |d, at| {
                 d.child(
-                    pressable(
-                        p,
-                        "member-toggle",
-                        if open { "收合" } else { "展開完整名片" },
-                        false,
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.card_open = !this.card_open;
-                            cx.notify();
-                        }),
-                    )
-                    .aria_expanded(open),
+                    div()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(format!("更新於 {}", updated_at(at))),
                 )
             })
+            .child(button(
+                &self.runtime,
+                p,
+                "member-refresh",
+                "更新名片",
+                Action::RefreshProfile,
+                false,
+                !m.binding,
+            ))
     }
 
-    /// 頭像、角色名稱、流派與會員稱號、伺服器、UID 與簽名。
+    /// 頭像、角色名稱、流派與會員稱號、伺服器與幫會、UID 與簽名。
     fn identity(
         &self,
         m: &Model,
@@ -916,6 +1012,7 @@ impl Dashboard {
                 m.account.server.as_deref(),
             ),
         };
+        let guild = shown.and_then(|card| card.guild);
         let school = shown.and_then(|card| card.school);
         let school_accent = school.and_then(accent_of);
         // 名片屬於別的角色時，連頭像也不使用。
@@ -931,6 +1028,13 @@ impl Dashboard {
                     .and_then(|card| card.title)
                     .map(|title| chip(title.to_owned(), p.accent, p.accent_soft)),
             );
+        let labelled = |label: &'static str, value: &str| {
+            div()
+                .flex()
+                .gap_2()
+                .child(div().text_color(p.muted).child(label))
+                .child(value.to_owned())
+        };
         div()
             .flex()
             .items_start()
@@ -951,15 +1055,15 @@ impl Dashboard {
                             .child(name.to_owned()),
                     )
                     .child(chips)
-                    .when_some(server, |d, server| {
-                        d.child(
-                            div()
-                                .text_sm()
-                                .text_color(p.muted)
-                                .truncate()
-                                .child(format!("伺服器　{server}")),
-                        )
-                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x_4()
+                            .text_sm()
+                            .children(server.map(|server| labelled("伺服器", server)))
+                            .children(guild.map(|guild| labelled("幫會", guild))),
+                    )
                     .when_some(uid, |d, uid| {
                         d.child(
                             div()
@@ -967,8 +1071,9 @@ impl Dashboard {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(div().text_sm().text_color(p.muted).child("UID"))
-                                .child(self.uid_value(p, uid, "member-copy-uid", cx)),
+                                .text_sm()
+                                .child(div().text_color(p.muted).child("UID"))
+                                .child(self.uid_value(p, uid, cx)),
                         )
                     })
                     .when_some(shown.and_then(|card| card.signature), |d, signature| {
@@ -984,7 +1089,7 @@ impl Dashboard {
     }
 
     /// UID 與「複製」按鈕；複製後顯示「已複製」。
-    fn uid_value(&self, p: &Palette, uid: &str, id: &'static str, cx: &Context<Self>) -> Div {
+    fn uid_value(&self, p: &Palette, uid: &str, cx: &Context<Self>) -> Div {
         let value = uid.to_owned();
         let copied = self.copied.as_deref() == Some(uid);
         div()
@@ -995,8 +1100,8 @@ impl Dashboard {
             .child(div().text_sm().child(uid.to_owned()))
             .child(mini(
                 p,
-                id,
-                "複製 UID",
+                "member-copy-uid",
+                "複製",
                 cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
                     this.copied = Some(value.clone());
@@ -1008,29 +1113,18 @@ impl Dashboard {
             })
     }
 
-    /// 重新綁定提示、綁定進度、更新狀態與最近更新時間。
-    fn card_notes(&self, m: &Model, p: &Palette, stale: bool, has_card: bool) -> Div {
+    /// 重新綁定提示、綁定進度與更新狀態。
+    fn card_notes(&self, m: &Model, p: &Palette, stale: bool) -> Div {
         div()
             .flex()
             .flex_col()
             .gap_1()
             .when(m.profile_needs_binding, |d| {
-                d.child(
-                    banner(
-                        "會員中心的登入已失效，需要重新綁定才能更新名片。".to_owned(),
-                        p.warn,
-                        p.warn_soft,
-                    )
-                    .child(button(
-                        &self.runtime,
-                        p,
-                        "member-rebind",
-                        "重新綁定",
-                        Action::Bind,
-                        true,
-                        !m.busy && !m.binding,
-                    )),
-                )
+                d.child(banner(
+                    "會員中心的登入已失效，請按下方的「重新綁定」後再更新名片。".to_owned(),
+                    p.warn,
+                    p.warn_soft,
+                ))
             })
             .when(m.binding, |d| {
                 d.child(
@@ -1069,142 +1163,69 @@ impl Dashboard {
                         .child(m.profile_message.clone()),
                 )
             })
-            .when_some(m.profile_updated.filter(|_| has_card), |d, at| {
-                d.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .child(format!("更新於 {}", updated_at(at))),
-                )
-            })
     }
 
-    /// 手動更新名片，以及前往官網會員中心處理需要親自確認的項目。
-    fn card_actions(&self, m: &Model, p: &Palette) -> Div {
+    /// 展開或收合完整名片，以及在內嵌分頁開啟官網會員中心。
+    fn card_footer(&self, p: &Palette, has_card: bool, cx: &Context<Self>) -> Div {
+        let open = self.card_open && has_card;
         div()
             .flex()
             .flex_wrap()
+            .items_center()
             .gap_2()
-            .child(button(
-                &self.runtime,
-                p,
-                "member-refresh",
-                "更新名片",
-                Action::RefreshProfile,
-                false,
-                !m.binding,
-            ))
+            .when(has_card, |d| {
+                d.child(
+                    pressable(
+                        p,
+                        "member-toggle",
+                        if open {
+                            "收合名片"
+                        } else {
+                            "展開完整名片"
+                        },
+                        false,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.card_open = !this.card_open;
+                            cx.notify();
+                        }),
+                    )
+                    .aria_expanded(open),
+                )
+            })
             .child(pressable(
                 p,
                 "member-open",
-                "開啟會員中心",
+                "會員中心",
                 false,
                 true,
-                |_, _, cx| cx.open_url(Site::Vip.page()),
+                cx.listener(|this, _, window, cx| this.open_page(Site::Vip.page(), window, cx)),
             ))
     }
 
-    /// 讓介面跟隨角色流派的開關；名片沒有流派時不顯示。
-    fn follow_school(
-        &self,
-        m: &Model,
-        p: &Palette,
-        shown: Option<&Card<'_>>,
-    ) -> Option<Stateful<Div>> {
-        let school = shown?.school?;
-        let hint = if accent_of(school).is_none() {
-            format!("找不到「{school}」對應的流派主題，維持目前設定")
-        } else if m.settings.follow_school {
-            format!("目前套用「{school}」的配色與人物圖；手選流派可固定外觀")
-        } else {
-            format!("開啟後套用「{school}」的配色與人物圖")
-        };
-        let runtime = self.runtime.clone();
-        Some(toggle(
-            p,
-            "member-follow-school",
-            "跟隨角色流派",
-            hint,
-            m.settings.follow_school,
-            move |_, _, _| runtime.act(Action::FollowSchool),
-        ))
-    }
-
-    /// 展開後的完整內容：全部欄位與清單，最後是匯出。
+    /// 展開後的完整內容：角色資料、會員福利、攜友活動、登入狀態，最後是匯出。
     fn expanded(&self, m: &Model, p: &Palette, card: &Card<'_>, cx: &Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_5()
             .pt_4()
             .border_t_1()
             .border_color(p.border)
-            .child(self.fields(m, p, card, cx))
-            .child(list_section(p, "其他資料", card.details))
-            .child(list_section(p, "會員福利", card.benefits))
-            .child(list_section(p, "攜友摘要", card.friends))
+            .child(section(p, "角色資料", &card.role_rows()))
+            .child(benefit_section(p, &card.benefit_rows()))
+            .child(section(p, "攜友活動", card.friends))
+            .child(login_section(m, p))
             .child(self.export_panel(m, p, cx))
     }
 
-    fn fields(&self, m: &Model, p: &Palette, card: &Card<'_>, cx: &Context<Self>) -> Div {
-        let plain = |value: Option<&str>| match value {
-            Some(value) => div().child(value.to_owned()),
-            None => div().text_color(p.muted).child("—"),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .child(field(p, "角色名稱", plain(Some(card.name))))
-            .child(field(
-                p,
-                "角色 UID",
-                card.uid.map_or_else(
-                    || plain(None),
-                    |uid| self.uid_value(p, uid, "member-copy-uid-detail", cx),
-                ),
-            ))
-            .child(field(p, "伺服器", plain(card.server)))
-            .child(field(p, "流派", plain(card.school)))
-            .child(field(p, "幫會", plain(card.guild)))
-            .child(field(p, "會員稱號", plain(card.title)))
-            .child(field(p, "個性簽名", plain(card.signature)))
-            .child(field(
-                p,
-                "可領取福利",
-                card.claimable
-                    .map_or_else(|| plain(None), |n| plain(Some(&format!("{n} 項")))),
-            ))
-            .child(field(
-                p,
-                "最近更新",
-                m.profile_updated
-                    .map_or_else(|| plain(None), |at| plain(Some(&updated_at(at)))),
-            ))
-    }
-
-    /// 匯出面板：勾選內容、選擇存檔位置。UID 與幫會獨立成一組。
+    /// 匯出面板：勾選要放進圖片的內容，再選擇存檔位置。
     fn export_panel(&self, m: &Model, p: &Palette, cx: &Context<Self>) -> Div {
         let busy = self.export.busy;
-        let general = Part::GENERAL
+        let choices = Part::ALL
             .into_iter()
             .filter(|part| *part != Part::Avatar || m.avatar.is_some())
-            .map(|part| self.export_toggle(p, part, cx));
-        let sensitive = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_lg()
-            .bg(p.warn_soft)
-            .child(
-                div()
-                    .px_2()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.warn)
-                    .child("敏感資料：預設不匯出，開啟後各自單獨列出"),
-            )
-            .children(Part::SENSITIVE.map(|part| self.export_toggle(p, part, cx)));
+            .map(|part| self.export_choice(p, part, cx));
         let result = self.export.note.as_ref().map(|note| match note {
             Ok(path) => {
                 let saved = path.clone();
@@ -1235,31 +1256,21 @@ impl Dashboard {
             .pt_3()
             .border_t_1()
             .border_color(p.border)
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("匯出角色名片（SVG）"),
-            )
-            .child(div().text_xs().text_color(p.muted).child(format!(
-                "勾選要放進圖片的內容，再選擇存檔位置。每個清單最多匯出 {EXPORT_LIMIT} 項。"
-            )))
-            .children(general)
-            .child(sensitive)
+            .child(heading("匯出名片圖片（SVG）"))
+            .child(div().text_xs().text_color(p.muted).child(
+                "角色名稱、伺服器、幫會、UID 與流派一定會放進圖片，其他內容可以點選加入或移除。",
+            ))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .children(choices)
                     .child(pressable(
                         p,
                         "export-save",
-                        if busy {
-                            "選擇檔案中…"
-                        } else {
-                            "選擇位置並匯出"
-                        },
+                        if busy { "選擇檔案中…" } else { "匯出" },
                         true,
                         !busy,
                         cx.listener(|this, _, _, cx| this.start_export(cx)),
@@ -1268,18 +1279,43 @@ impl Dashboard {
             .children(result)
     }
 
-    fn export_toggle(&self, p: &Palette, part: Part, cx: &Context<Self>) -> Stateful<Div> {
-        toggle(
-            p,
-            part.id(),
-            part.label(),
-            part.hint(),
-            self.export.options.on(part),
-            cx.listener(move |this, _, _, cx| {
+    /// 匯出內容的勾選標籤：選取時以主題色顯示並加上勾號。
+    fn export_choice(&self, p: &Palette, part: Part, cx: &Context<Self>) -> Stateful<Div> {
+        let on = self.export.options.on(part);
+        let (fg, bg) = if on {
+            (p.accent, p.accent_soft)
+        } else {
+            (p.muted, p.neutral_soft)
+        };
+        let focus = p.text;
+        div()
+            .id(part.id())
+            .role(Role::CheckBox)
+            .aria_label(part.label())
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .accessibility_id(part.id())
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .text_xs()
+            .bg(bg)
+            .text_color(fg)
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .hover(|s| s.opacity(0.8))
+            .focus(move |s| s.border_color(focus))
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.export.options.flip(part);
                 cx.notify();
-            }),
-        )
+            }))
+            .child(if on {
+                format!("✓ {}", part.label())
+            } else {
+                part.label().to_owned()
+            })
     }
 
     /// 開啟存檔視窗，把目前勾選的內容寫成 SVG；寫檔在背景進行，不卡住介面。
@@ -1361,11 +1397,11 @@ mod tests {
             name: "某某",
             uid: Some("20481024"),
             server: Some("緣定今生"),
-            school: Some("神相"),
+            school: Some("素問"),
             guild: Some("清風寨"),
-            title: Some("閒雲自在"),
-            signature: Some("清風寨第一，UID 20481024"),
-            claimable: Some(2),
+            title: Some("把酒臨風"),
+            signature: Some("清風徐來"),
+            claimable: Some(1),
             details,
             benefits,
             friends,
@@ -1373,87 +1409,118 @@ mod tests {
     }
 
     #[test]
-    fn uid_and_guild_stay_out_of_the_export_unless_enabled() {
+    fn role_rows_skip_repeated_fields_and_tidy_values() {
         let details = [
-            pair("會員等級", "1"),
-            pair("角色ID", "20481024"),
+            pair("會員等級", "4"),
+            pair("累計登入天數", "650"),
+            pair("名片稱謂", "金蘭宿契笑聽絃"),
+            pair("段位・副本", "宗師三階（等級 1，子等級 3）"),
+            pair("段位・閒趣", "子等級 2"),
+            pair("段位", "未提供（官網顯示：目前階段已過期）"),
+            pair("角色等級（登入資料）", "87"),
+            pair("職業編號（登入資料）", "6"),
+            pair("下一會員等級", "臥看千山"),
             pair("所屬幫會", "清風寨"),
-            pair("備註", "加入清風寨，編號 20481024"),
+            pair("角色ID", "20481024"),
         ];
-        let card = card(&details, &[], &[]);
-        let rows = card.rows(Options::default());
-        let all = rows
-            .iter()
-            .map(|(label, value)| format!("{label}={value}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            !all.contains("20481024") && !all.contains("清風寨"),
-            "關閉時 UID 與幫會不得出現在任何列：\n{all}"
-        );
-        assert!(rows.contains(&pair("會員等級", "1")));
-        assert!(rows.contains(&pair("備註", "加入＊＊＊，編號 ＊＊＊")));
-        assert!(rows.contains(&pair("簽名", "＊＊＊第一，UID ＊＊＊")));
-
-        let shared = Options {
-            uid: true,
-            guild: true,
-            ..Options::default()
-        };
-        let rows = card.rows(shared);
-        assert_eq!(rows.iter().filter(|(_, v)| v == "20481024").count(), 1);
-        assert_eq!(rows.iter().filter(|(_, v)| v == "清風寨").count(), 1);
         assert_eq!(
-            rows[rows.len() - 2..].to_vec(),
-            vec![pair("角色 UID", "20481024"), pair("幫會", "清風寨")],
-            "UID 與幫會獨立成最後兩列"
+            card(&details, &[], &[]).role_rows(),
+            [
+                pair("會員等級", "4 級，下一級：臥看千山"),
+                pair("累計登入", "650 天"),
+                pair("名片稱謂", "金蘭宿契笑聽絃"),
+                pair("段位・副本", "宗師三階"),
+                pair("段位・閒趣", "子等級 2"),
+                pair("段位", "未提供（官網顯示：目前階段已過期）"),
+                pair("角色等級", "87"),
+            ]
         );
-        assert!(rows.contains(&pair("簽名", "清風寨第一，UID 20481024")));
+        let only_next = [pair("下一會員等級", "臥看千山")];
+        assert_eq!(
+            card(&only_next, &[], &[]).role_rows(),
+            [pair("下一會員等級", "臥看千山")],
+            "沒有會員等級時保留下一級"
+        );
     }
 
     #[test]
-    fn stored_uid_in_details_is_used_only_when_enabled() {
-        let details = [pair("UID", "99887766")];
-        let mut card = card(&details, &[], &[]);
-        card.uid = None;
-        card.guild = None;
-        card.signature = Some("編號 99887766");
-        let hidden = card.rows(Options::default());
-        assert!(hidden.iter().all(|(_, v)| !v.contains("99887766")));
-        let shared = card.rows(Options {
-            uid: true,
-            ..Options::default()
-        });
-        assert_eq!(shared.last(), Some(&pair("角色 UID", "99887766")));
+    fn benefits_split_status_and_merge_login_milestones() {
+        let details = [pair("累計登入天數", "650")];
+        let benefits = [
+            pair("登入里程碑進度", "已累計登入 650 天"),
+            pair("已解鎖權益", "2 / 4"),
+            pair(
+                "日禮包",
+                "類型：日禮包；狀態：已領取；獎勵：交子×5000；下一級：臥看千山（交子×8000）",
+            ),
+            pair("登入 100 天獎勵", "狀態：已領取；獎勵：玉華染×1"),
+            pair("登入 600 天獎勵", "狀態：可領取；獎勵：聊天氣泡×1"),
+            pair("登入 700 天獎勵", "狀態：未解鎖；獎勵：首頁主題×1"),
+            pair("登入 800 天獎勵", "狀態：未解鎖"),
+        ];
+        let card = card(&details, &benefits, &[]);
+        let rows = card.benefit_rows();
+        let labels: Vec<_> = rows.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["已解鎖權益", "日禮包", "登入獎勵"]);
+        assert_eq!(rows[0].brief(), "2 / 4");
+        assert_eq!(rows[1].status.as_deref(), Some("已領取"));
+        assert_eq!(
+            rows[1].notes,
+            ["獎勵：交子×5000", "下一級：臥看千山（交子×8000）"]
+        );
+        assert_eq!(
+            rows[2],
+            Benefit {
+                label: "登入獎勵".to_owned(),
+                status: Some("可領取".to_owned()),
+                notes: vec![
+                    "可領取：600 天（聊天氣泡×1）".to_owned(),
+                    "下一個：700 天（首頁主題×1）".to_owned(),
+                ],
+            }
+        );
+        let without_days = super::tests::card(&[], &benefits, &[]);
+        assert_eq!(
+            without_days.benefit_rows()[0].label,
+            "登入里程碑進度",
+            "角色資料沒有累計登入天數時保留里程碑進度"
+        );
     }
 
     #[test]
-    fn lists_follow_their_toggles_and_are_capped() {
+    fn export_always_has_identity_and_follows_choices() {
+        let details = [pair("會員等級", "4"), pair("所屬幫會", "清風寨")];
         let benefits: Vec<_> = (0..EXPORT_LIMIT + 3)
-            .map(|i| pair(&format!("權益{i}"), "可領取"))
+            .map(|i| pair(&format!("權益{i}"), "狀態：已領取"))
             .collect();
-        let friends = [pair("本週攜友", "2 位")];
-        let card = card(&[], &benefits, &friends);
+        let friends = [pair("本期活動", "進行中")];
+        let card = card(&details, &benefits, &friends);
         let rows = card.rows(Options::default());
+        assert_eq!(
+            rows[..6].to_vec(),
+            [
+                pair("伺服器", "緣定今生"),
+                pair("幫會", "清風寨"),
+                pair("角色 UID", "20481024"),
+                pair("流派", "素問"),
+                pair("會員稱號", "把酒臨風"),
+                pair("可領取福利", "1 項"),
+            ]
+        );
+        assert!(rows.contains(&pair("會員等級", "4 級")));
+        assert_eq!(rows.iter().filter(|(_, v)| v == "清風寨").count(), 1);
         assert_eq!(
             rows.iter().filter(|(l, _)| l.starts_with("福利・")).count(),
             EXPORT_LIMIT
         );
+        assert!(rows.contains(&pair("福利・權益0", "已領取")));
         assert!(rows.contains(&pair("會員福利", "另有 3 項未列出")));
-        assert!(rows.contains(&pair("攜友・本週攜友", "2 位")));
-        let none = card.rows(Options {
-            avatar: false,
-            signature: false,
-            details: false,
-            benefits: false,
-            friends: false,
-            uid: false,
-            guild: false,
-        });
-        assert_eq!(
-            none.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
-            ["伺服器", "流派", "會員稱號", "可領取福利"]
-        );
+        assert!(rows.contains(&pair("攜友・本期活動", "進行中")));
+        let mut none = Options::default();
+        for part in Part::ALL {
+            none.flip(part);
+        }
+        assert_eq!(rows[..6].to_vec(), card.rows(none));
     }
 
     #[test]
@@ -1476,19 +1543,5 @@ mod tests {
             "abcdefghij-角色名片.svg"
         );
         assert_eq!(file_name(" . "), "角色名片.svg");
-    }
-
-    #[test]
-    fn detail_labels_for_uid_and_guild_are_recognised() {
-        for label in ["UID", "角色ID", "角色 ID", "ID", "角色編號", "玩家ID"] {
-            assert!(kind(label) == Some(Part::Uid), "{label}");
-        }
-        for label in ["幫會", "所屬幫會", "公會名稱", "Guild"] {
-            assert!(kind(label) == Some(Part::Guild), "{label}");
-        }
-        for label in ["會員等級", "賽季", "段位・副本", "角色等級（登入資料）"]
-        {
-            assert!(kind(label).is_none(), "{label}");
-        }
     }
 }
