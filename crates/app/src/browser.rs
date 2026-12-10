@@ -1,27 +1,19 @@
-//! 儲值中心的內嵌瀏覽器（Windows WebView2）：上方是分頁列，網頁要求開新視窗時改開成新分頁。
-//! 新分頁沿用原頁的 WebView2 環境，並交給網頁當作 window.open 的結果，
+//! 主視窗「儲值中心」頁的內嵌瀏覽器（Windows WebView2）。
+//! WebView 是主視窗的子視窗，疊在頁面內容區；分頁列由 GPUI 繪製。
+//! 網頁要求開新視窗時改開成新分頁，並沿用原頁的 WebView2 環境，
 //! 所以登入 SDK 這類依賴 window.opener 的流程照常運作。
-use crate::{
-    codes,
-    runtime::Runtime,
-    theme::Palette,
-    ui::{FONT, pressable},
-};
+//! 儲值頁載入後若尚未登入，自動以已綁定角色的 UID 登入。
+use crate::{codes, theme::Palette, ui::pressable};
 use anyhow::{Result, bail};
-use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, FontWeight, Global, IntoElement, Render,
-    Role, Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-    div, prelude::*, px, size,
-};
+use gpui_kit::{Div, FontWeight, Role, Stateful, Window, div, prelude::*, px};
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
 use std::{
     cell::RefCell,
     num::NonZeroIsize,
+    path::PathBuf,
     rc::{Rc, Weak},
-    sync::Arc,
-    time::Duration,
 };
 use wry::{
     NewWindowResponse, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
@@ -30,7 +22,10 @@ use wry::{
 };
 
 /// 分頁列高度（邏輯像素）；網頁畫面放在分頁列下方。
-const BAR: f64 = 44.;
+pub(crate) const BAR: f32 = 44.;
+/// 儲值頁的版面寬度；內容區較窄時等比縮小網頁，不出現水平捲軸。
+// ponytail: 寬度固定取自 2026-12 的儲值頁；網站改版時需更新。
+const PAGE_WIDTH: f64 = 1200.;
 
 struct Tab {
     id: u64,
@@ -48,11 +43,13 @@ struct Tabs {
     closed: Vec<u64>,
     /// 分頁或標題有變動，需要重繪分頁列。
     changed: bool,
+    /// 每個分頁載入時注入的自動登入腳本；尚未綁定角色時沒有。
+    login: Option<String>,
 }
 
 type Shared = Rc<RefCell<Tabs>>;
 
-/// 瀏覽器視窗的 HWND；網頁要求開新視窗時，用它在同一個視窗內建立分頁。
+/// 主視窗的 HWND；網頁要求開新視窗時，用它在同一個視窗內建立分頁。
 #[derive(Clone, Copy)]
 struct Parent(NonZeroIsize);
 
@@ -60,8 +57,8 @@ impl HasWindowHandle for Parent {
     #[allow(unsafe_code)]
     fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
         let raw = RawWindowHandle::Win32(Win32WindowHandle::new(self.0));
-        // SAFETY: Parent 只存在於 BrowserView 與其分頁的事件處理器；分頁（WebView）隨 BrowserView
-        // 在瀏覽器視窗關閉時一起釋放，所以建立分頁時這個 HWND 一定仍然有效。
+        // SAFETY: Parent 只存在於 Browser 與其分頁的事件處理器；分頁（WebView）隨 Browser
+        // 在主視窗關閉時一起釋放，所以建立分頁時這個 HWND 一定仍然有效。
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
     }
 }
@@ -73,14 +70,47 @@ fn parent_of(window: &Window) -> Result<Parent> {
     }
 }
 
-/// 網頁畫面的位置：分頁列以下的整個視窗。
-fn content(window: &Window) -> Rect {
+/// 網頁畫面的位置：左側欄與分頁列以外的區域。
+pub(crate) fn content(window: &Window, left: f32) -> Rect {
     let size = window.viewport_size();
-    let (width, height) = (f64::from(size.width), f64::from(size.height));
+    let (width, height) = (f32::from(size.width), f32::from(size.height));
     Rect {
-        position: LogicalPosition::new(0., BAR).into(),
-        size: LogicalSize::new(width, (height - BAR).max(0.)).into(),
+        position: LogicalPosition::new(left, BAR).into(),
+        size: LogicalSize::new((width - left).max(0.), (height - BAR).max(0.)).into(),
     }
+}
+
+/// 儲值頁的自動登入：切到「角色ID登入」、填入 UID、勾選同意書並按登入。
+/// 已登入時不動作；同一個分頁只嘗試一次，使用者登出後不會再自動登入。
+fn auto_login(uid: &str) -> String {
+    let uid = serde_json::Value::from(uid).to_string();
+    format!(
+        r#"(() => {{
+  const uid = {uid};
+  if (location.hostname !== 'pay.envoygames.tw' || !location.pathname.includes('/nsh')) return;
+  const key = 'nsh-toolbox-auto-login';
+  if (sessionStorage.getItem(key)) return;
+  const loggedIn = () => [...document.querySelectorAll('button, a')]
+    .some(e => e.innerText.replace(/\s/g, '') === '登出');
+  let tries = 0;
+  const timer = setInterval(() => {{
+    if (++tries > 80 || loggedIn()) return clearInterval(timer);
+    const tab = document.querySelector('.roleid-tab-item');
+    if (tab && !tab.classList.contains('active')) return tab.click();
+    const input = document.querySelector('input[placeholder="請輸入角色ID"]');
+    const button = document.querySelector('button.userid-login-btn');
+    if (!input || !button) return;
+    clearInterval(timer);
+    sessionStorage.setItem(key, '1');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, uid);
+    input.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    const consent = [...document.querySelectorAll('input.bui-checkbox-input')]
+      .find(c => (c.closest('label, div') || {{}}).innerText?.includes('同意'));
+    if (consent && !consent.checked) consent.click();
+    setTimeout(() => button.click(), 200);
+  }}, 250);
+}})();"#
+    )
 }
 
 /// 事件處理器在 WebView2 的訊息迴圈執行；分頁狀態正被使用時略過這次更新。
@@ -99,13 +129,17 @@ fn open_tab(
     parent: Parent,
     builder: WebViewBuilder<'_>,
 ) -> wry::Result<NewWindowResponse> {
-    let (id, bounds) = {
+    let (id, bounds, login) = {
         let mut tabs = tabs.borrow_mut();
         tabs.next += 1;
-        (tabs.next, tabs.bounds)
+        (tabs.next, tabs.bounds, tabs.login.clone())
     };
     let title = Rc::new(RefCell::new(String::new()));
     let weak = Rc::downgrade(tabs);
+    let builder = match login {
+        Some(script) => builder.with_initialization_script(script),
+        None => builder,
+    };
     let view = builder
         .with_bounds(bounds)
         .with_document_title_changed_handler({
@@ -135,62 +169,48 @@ fn open_tab(
     Ok(response)
 }
 
-pub(crate) struct BrowserView {
-    runtime: Arc<Runtime>,
-    tabs: Shared,
-    error: Option<String>,
-    /// 已套用到 WebView 的位置、目前分頁與分頁數；有變動才呼叫 Win32。
-    applied: Option<(Rect, usize, usize)>,
-    _context: WebContext,
-    _poll: Task<()>,
+/// 對目前分頁執行操作（上一頁、重新整理等）。
+fn on_active(tabs: &Shared, f: impl FnOnce(&WebView) -> wry::Result<()>) {
+    if let Ok(tabs) = tabs.try_borrow()
+        && let Some(tab) = tabs.list.get(tabs.active)
+        && let Err(e) = f(&tab.view)
+    {
+        eprintln!("內嵌瀏覽器操作失敗：{e}");
+    }
 }
 
-impl BrowserView {
-    fn new(runtime: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+pub(crate) struct Browser {
+    tabs: Shared,
+    /// 已套用到 WebView 的位置、目前分頁、分頁數與是否顯示；有變動才呼叫 Win32。
+    applied: Option<(Rect, usize, usize, bool)>,
+    _context: WebContext,
+}
+
+impl Browser {
+    /// 在主視窗建立瀏覽器並載入儲值頁；`uid` 為已綁定角色，用來自動登入。
+    pub fn new(window: &Window, data: PathBuf, uid: Option<&str>, bounds: Rect) -> Result<Self> {
+        let parent = parent_of(window)?;
         let tabs: Shared = Rc::default();
-        tabs.borrow_mut().bounds = content(window);
-        // 儲值中心的登入保存在這裡，下次開啟不必重新登入。
-        let mut context = WebContext::new(Some(runtime.paths.profile.with_file_name("webview")));
-        let error = match parent_of(window) {
-            Ok(parent) => {
-                let builder =
-                    WebViewBuilder::new_with_web_context(&mut context).with_url(codes::TOPUP);
-                open_tab(&tabs, parent, builder).err().map(|e| {
-                    format!(
-                        "無法啟動內嵌瀏覽器，請確認已安裝 Microsoft Edge WebView2 執行階段：{e}"
-                    )
-                })
-            }
-            Err(e) => Some(format!("{e:#}")),
-        };
-        let poll = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(150))
-                    .await;
-                if this
-                    .update_in(cx, |view, window, cx| view.poll(window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        Self {
-            runtime,
+        {
+            let mut tabs = tabs.borrow_mut();
+            tabs.bounds = bounds;
+            tabs.login = uid.map(auto_login);
+        }
+        let mut context = WebContext::new(Some(data));
+        let builder = WebViewBuilder::new_with_web_context(&mut context).with_url(codes::TOPUP);
+        open_tab(&tabs, parent, builder)?;
+        Ok(Self {
             tabs,
-            error,
             applied: None,
             _context: context,
-            _poll: poll,
-        }
+        })
     }
 
-    /// 移除使用者關閉或已被網頁關閉的分頁；分頁全部關閉時關閉視窗。
-    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (removed, changed, empty) = {
+    /// 移除使用者關閉或已被網頁關閉的分頁；分頁列需要重繪時回傳 true。
+    pub fn poll(&mut self) -> bool {
+        let (removed, changed) = {
             let Ok(mut tabs) = self.tabs.try_borrow_mut() else {
-                return;
+                return false;
             };
             let mut closed = std::mem::take(&mut tabs.closed);
             // 網頁呼叫 window.close()（或開啟者關閉彈出視窗）時，WebView2 直接銷毀分頁的容器視窗；
@@ -211,242 +231,160 @@ impl BrowserView {
                 removed = gone;
             }
             let changed = std::mem::take(&mut tabs.changed) || !removed.is_empty();
-            (removed, changed, tabs.list.is_empty())
+            (removed, changed)
         };
         // 釋放 WebView 會處理訊息迴圈，放在借用之外。
         drop(removed);
-        if empty && self.error.is_none() {
-            window.remove_window();
-        } else if changed {
-            cx.notify();
-        }
+        changed
     }
 
-    fn select(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Ok(mut tabs) = self.tabs.try_borrow_mut()
-            && let Some(index) = tabs.list.iter().position(|tab| tab.id == id)
-        {
-            tabs.active = index;
-            cx.notify();
-        }
-    }
-
-    fn close(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(mut tabs) = self.tabs.try_borrow_mut() {
-            tabs.closed.push(id);
-        }
-        self.poll(window, cx);
-    }
-
-    fn active(&self, f: impl FnOnce(&WebView) -> wry::Result<()>) {
-        if let Ok(tabs) = self.tabs.try_borrow()
-            && let Some(tab) = tabs.list.get(tabs.active)
-            && let Err(e) = f(&tab.view)
-        {
-            eprintln!("內嵌瀏覽器操作失敗：{e}");
-        }
-    }
-
-    /// 讓 WebView 貼齊分頁列下方，只顯示目前分頁。
-    fn sync(&mut self, window: &Window) {
-        let bounds = content(window);
+    /// 讓 WebView 貼齊內容區；離開儲值中心頁時全部隱藏。
+    pub fn sync(&mut self, bounds: Rect, visible: bool) {
         let Ok(mut tabs) = self.tabs.try_borrow_mut() else {
             return;
         };
         tabs.bounds = bounds;
-        let state = (bounds, tabs.active, tabs.list.len());
+        let state = (bounds, tabs.active, tabs.list.len(), visible);
         if self.applied == Some(state) {
             return;
         }
         self.applied = Some(state);
+        let width = bounds.size.to_logical::<f64>(1.).width;
+        let zoom = (width / PAGE_WIDTH).clamp(0.6, 1.);
         for (index, tab) in tabs.list.iter().enumerate() {
             if let Err(e) = tab
                 .view
                 .set_bounds(bounds)
-                .and_then(|()| tab.view.set_visible(index == tabs.active))
+                .and_then(|()| tab.view.zoom(zoom))
+                .and_then(|()| tab.view.set_visible(visible && index == tabs.active))
             {
                 eprintln!("內嵌瀏覽器版面更新失敗：{e}");
             }
         }
     }
-}
 
-impl Render for BrowserView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = {
-            let m = self.runtime.model();
-            Palette::new(
-                m.settings.theme,
-                m.settings.accent,
-                window.appearance(),
-                false,
-            )
-        };
-        self.sync(window);
-        // GPUI 的畫面疊在 WebView 子視窗之上；網頁區不上底色，WebView 才看得到。
-        let root = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .font_family(FONT)
-            .text_color(p.text);
-        if let Some(error) = &self.error {
-            return root
-                .bg(p.bg)
-                .p_6()
-                .gap_4()
-                .child(div().text_sm().child(error.clone()))
-                .child(div().flex().child(pressable(
-                    &p,
-                    "topup-system",
-                    "改用系統瀏覽器開啟",
-                    true,
-                    true,
-                    |_, _, cx| cx.open_url(codes::TOPUP),
-                )));
-        }
-        let entity = cx.entity();
+    /// 分頁列：上一頁、下一頁、重新整理、儲值首頁與分頁。只剩一個分頁時不能關閉。
+    pub fn bar(&self, p: &Palette) -> Div {
         let nav = |id: &'static str, label: &'static str, act: fn(&WebView) -> wry::Result<()>| {
-            let entity = entity.clone();
-            pressable(&p, id, label, false, true, move |_, _, cx| {
-                entity.read(cx).active(act);
+            let tabs = self.tabs.clone();
+            pressable(p, id, label, false, true, move |_, _, _| {
+                on_active(&tabs, act)
             })
         };
-        let tabs = self.tabs.try_borrow().ok();
-        let items: Vec<_> = tabs
-            .iter()
-            .flat_map(|tabs| {
+        let items: Vec<_> = self
+            .tabs
+            .try_borrow()
+            .map(|tabs| {
+                let closable = tabs.list.len() > 1;
                 tabs.list
                     .iter()
                     .enumerate()
-                    .map(move |(i, tab)| (i == tabs.active, tab))
+                    .map(|(index, tab)| self.tab(p, tab, index == tabs.active, closable))
+                    .collect()
             })
-            .map(|(active, tab)| {
-                let id = tab.id;
-                let title = tab
-                    .title
-                    .try_borrow()
-                    .map(|t| t.trim().to_owned())
-                    .unwrap_or_default();
-                let title = if title.is_empty() {
-                    "載入中…".to_owned()
-                } else {
-                    title
-                };
-                let (hover, surface, muted) = (p.hover, p.surface, p.muted);
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .h(px(BAR))
+            .px_2()
+            .bg(p.sidebar)
+            .border_b_1()
+            .border_color(p.border)
+            .child(nav("back", "上一頁", WebView::go_back))
+            .child(nav("forward", "下一頁", WebView::go_forward))
+            .child(nav("reload", "重新整理", WebView::reload))
+            .child(nav("home", "儲值首頁", |view| {
+                view.load_url(codes::TOPUP)
+            }))
+            .child(
                 div()
-                    .id(("tab", id as usize))
-                    .role(Role::Tab)
-                    .aria_label(title.clone())
-                    .aria_selected(active)
                     .flex()
-                    .flex_shrink(1.)
-                    .items_center()
+                    .flex_1()
+                    .min_w_0()
                     .gap_1()
-                    .min_w(px(72.))
-                    .max_w(px(220.))
-                    .h(px(32.))
-                    .pl_3()
-                    .pr_1()
-                    .rounded_md()
-                    .text_sm()
-                    .cursor_pointer()
-                    .map(|d| {
-                        if active {
-                            d.bg(surface).font_weight(FontWeight::MEDIUM)
-                        } else {
-                            d.text_color(muted).hover(move |s| s.bg(hover))
-                        }
-                    })
-                    .on_click(cx.listener(move |view, _, _, cx| view.select(id, cx)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id(("close", id as usize))
-                            .role(Role::Button)
-                            .aria_label("關閉分頁")
-                            .px_1p5()
-                            .rounded_sm()
-                            .hover(move |s| s.bg(hover))
-                            .child("×")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.close(id, window, cx);
-                            })),
-                    )
+                    .pl_2()
+                    .overflow_hidden()
+                    .children(items),
+            )
+    }
+
+    fn tab(&self, p: &Palette, tab: &Tab, active: bool, closable: bool) -> Stateful<Div> {
+        let id = tab.id;
+        let title = tab
+            .title
+            .try_borrow()
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_default();
+        let title = if title.is_empty() {
+            "載入中…".to_owned()
+        } else {
+            title
+        };
+        let (hover, surface, muted) = (p.hover, p.surface, p.muted);
+        let select = self.tabs.clone();
+        let close = self.tabs.clone();
+        div()
+            .id(("tab", id as usize))
+            .role(Role::Tab)
+            .aria_label(title.clone())
+            .aria_selected(active)
+            .flex()
+            .flex_shrink(1.)
+            .items_center()
+            .gap_1()
+            .min_w(px(72.))
+            .max_w(px(220.))
+            .h(px(32.))
+            .pl_3()
+            .pr_1()
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .map(|d| {
+                if active {
+                    d.bg(surface).font_weight(FontWeight::MEDIUM)
+                } else {
+                    d.text_color(muted).hover(move |s| s.bg(hover))
+                }
             })
-            .collect();
-        drop(tabs);
-        root.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .h(px(BAR as f32))
-                .flex_shrink_0()
-                .px_2()
-                .bg(p.sidebar)
-                .border_b_1()
-                .border_color(p.border)
-                .child(nav("back", "上一頁", WebView::go_back))
-                .child(nav("forward", "下一頁", WebView::go_forward))
-                .child(nav("reload", "重新整理", WebView::reload))
-                .child(nav("home", "儲值首頁", |view| {
-                    view.load_url(codes::TOPUP)
-                }))
-                .child(
+            .on_click(move |_, window, _| {
+                if let Ok(mut tabs) = select.try_borrow_mut()
+                    && let Some(index) = tabs.list.iter().position(|tab| tab.id == id)
+                {
+                    tabs.active = index;
+                }
+                window.refresh();
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(title),
+            )
+            .when(closable, |d| {
+                d.child(
                     div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .pl_2()
-                        .overflow_hidden()
-                        .children(items),
-                ),
-        )
+                        .id(("close", id as usize))
+                        .role(Role::Button)
+                        .aria_label("關閉分頁")
+                        .px_1p5()
+                        .rounded_sm()
+                        .hover(move |s| s.bg(hover))
+                        .child("×")
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Ok(mut tabs) = close.try_borrow_mut() {
+                                tabs.closed.push(id);
+                            }
+                            window.refresh();
+                        }),
+                )
+            })
     }
-}
-
-struct BrowserWindow(AnyWindowHandle);
-impl Global for BrowserWindow {}
-
-/// 開啟儲值中心視窗；已開啟時移到最前面。
-pub(crate) fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
-    if let Some(&BrowserWindow(handle)) = cx.try_global::<BrowserWindow>()
-        && handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-    {
-        return Ok(());
-    }
-    let runtime = runtime.clone();
-    let (handle, _) = gpui_kit::open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1100.), px(780.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(640.), px(480.))),
-            window_background: WindowBackgroundAppearance::Transparent,
-            titlebar: Some(TitlebarOptions {
-                title: Some("儲值中心　逆水寒丨工具箱".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        cx,
-        move |window, cx| cx.new(|cx| BrowserView::new(runtime, window, cx)),
-    )?;
-    cx.set_global(BrowserWindow(handle));
-    Ok(())
 }

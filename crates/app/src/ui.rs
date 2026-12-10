@@ -34,15 +34,17 @@ pub(crate) const FONT: &str = "Noto Sans CJK TC";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
+    Topup,
     Log,
     Settings,
 }
 
 impl Page {
-    const ALL: [Self; 3] = [Self::Overview, Self::Log, Self::Settings];
+    const ALL: [Self; 4] = [Self::Overview, Self::Topup, Self::Log, Self::Settings];
     fn label(self) -> &'static str {
         match self {
             Self::Overview => "總覽",
+            Self::Topup => "儲值中心",
             Self::Log => "紀錄",
             Self::Settings => "設定",
         }
@@ -50,21 +52,31 @@ impl Page {
     fn id(self) -> &'static str {
         match self {
             Self::Overview => "nav-overview",
+            Self::Topup => "nav-topup",
             Self::Log => "nav-log",
             Self::Settings => "nav-settings",
         }
     }
 }
 
+/// 左側欄寬度；內嵌瀏覽器貼在它右邊。
+const SIDEBAR: f32 = 196.;
+
 struct Dashboard {
     runtime: Arc<Runtime>,
     page: Page,
     /// 每個頁面各自的捲動位置，切換頁面時不互相影響。
-    scroll: [ScrollHandle; 3],
+    scroll: [ScrollHandle; 4],
     /// 剛複製到剪貼簿的兌換碼，用來顯示「已複製」。
     copied: Option<String>,
-    /// 已套用到視窗的霧化玻璃設定；設定改變時才重新套用。
-    glass: Option<bool>,
+    /// 已套用到視窗的背景；霧化玻璃或內嵌瀏覽器改變時才重新套用。
+    background: Option<WindowBackgroundAppearance>,
+    /// 儲值中心的內嵌瀏覽器，第一次進入該頁時建立。
+    #[cfg(windows)]
+    browser: Option<crate::browser::Browser>,
+    browser_error: Option<String>,
+    #[cfg(windows)]
+    _poll: Option<gpui_kit::Task<()>>,
     _appearance: Subscription,
 }
 
@@ -246,15 +258,23 @@ fn switch(
         )
 }
 
+/// 加減器名稱的位置：標題放在前面，或單位放在數字後面（例如「00 時」）。
+#[derive(Clone, Copy)]
+enum Label {
+    Before(&'static str),
+    After(&'static str),
+}
+
 fn stepper(
     runtime: &Arc<Runtime>,
     p: &Palette,
     site: &'static str,
-    name: &'static str,
+    label: Label,
     value: String,
     key: &str,
     actions: [Action; 2],
 ) -> Div {
+    let (Label::Before(name) | Label::After(name)) = label;
     let small = |id: SharedString, sign: &'static str, action: Action| {
         let runtime = runtime.clone();
         let focus = p.accent;
@@ -283,17 +303,14 @@ fn stepper(
             .on_click(move |_, _, _| runtime.act(action))
             .child(sign)
     };
+    let text = || div().text_xs().text_color(p.muted).child(name);
     div()
         .flex()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .text_xs()
-                .text_color(p.muted)
-                .min_w(px(28.))
-                .child(name),
-        )
+        .when(matches!(label, Label::Before(_)), |d| {
+            d.child(text().min_w(px(28.)))
+        })
         .child(small(format!("{key}-down").into(), "−", actions[0]))
         .child(
             div()
@@ -305,6 +322,7 @@ fn stepper(
                 .child(value),
         )
         .child(small(format!("{key}-up").into(), "+", actions[1]))
+        .when(matches!(label, Label::After(_)), |d| d.child(text()))
 }
 
 fn update_text(state: &UpdateState) -> String {
@@ -353,10 +371,7 @@ impl Dashboard {
                         d.text_color(p.muted).hover(move |s| s.bg(hover))
                     }
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.page = page;
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, window, cx| this.show(page, window, cx)))
                 .child(
                     div()
                         .w(px(3.))
@@ -366,9 +381,9 @@ impl Dashboard {
                 )
                 .child(page.label())
         });
-        // 流派人物圖墊在側欄底部，上下緣淡入側欄底色，狀態卡疊在人物下半身上。
+        // 流派人物圖墊在側欄底部，狀態卡疊在人物下半身上。上緣的淡出做在圖檔的透明度裡：
+        // 側欄在霧化玻璃下是半透明的，再疊一層同色漸層會變成另一種深淺，露出方框。
         let art = m.settings.accent.art().map(|art| {
-            let clear = Rgba { a: 0., ..p.sidebar };
             div()
                 .absolute()
                 .bottom_0()
@@ -381,16 +396,6 @@ impl Dashboard {
                         .object_fit(ObjectFit::Contain)
                         .aria_label(format!("{}人物圖", m.settings.accent.label())),
                 )
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    180.,
-                    linear_color_stop(p.sidebar, 0.),
-                    linear_color_stop(clear, 0.3),
-                )))
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    0.,
-                    linear_color_stop(p.sidebar, 0.),
-                    linear_color_stop(clear, 0.35),
-                )))
         });
         div()
             .relative()
@@ -398,7 +403,7 @@ impl Dashboard {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(196.))
+            .w(px(SIDEBAR))
             .h_full()
             .p_3()
             .gap_1()
@@ -584,27 +589,75 @@ impl Dashboard {
         )
     }
 
-    /// 儲值中心捷徑；付款由使用者在網頁自行完成。Windows 以內嵌瀏覽器開啟。
-    fn topup_card(runtime: &Arc<Runtime>, p: &Palette) -> Div {
+    /// 切換頁面；第一次進入儲值中心時建立內嵌瀏覽器。
+    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
         #[cfg(windows)]
-        let open = {
-            let runtime = runtime.clone();
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                if let Err(e) = crate::browser::open(&runtime, cx) {
-                    let mut m = runtime.model();
-                    m.notice = format!("無法開啟內嵌瀏覽器，改用系統瀏覽器：{e:#}");
-                    m.revision += 1;
-                    drop(m);
-                    cx.open_url(codes::TOPUP);
+        if page == Page::Topup && self.browser.is_none() {
+            let uid = self.runtime.model().account.uid.clone();
+            match crate::browser::Browser::new(
+                window,
+                self.runtime.paths.profile.with_file_name("webview"),
+                uid.as_deref(),
+                crate::browser::content(window, SIDEBAR),
+            ) {
+                Ok(browser) => {
+                    self.browser = Some(browser);
+                    self.browser_error = None;
+                    // 移除被關閉的分頁、更新分頁標題。
+                    self._poll = Some(cx.spawn_in(window, async move |this, cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(150))
+                                .await;
+                            let alive = this.update_in(cx, |this: &mut Dashboard, _, cx| {
+                                if this.browser.as_mut().is_some_and(|b| b.poll()) {
+                                    cx.notify();
+                                }
+                            });
+                            if alive.is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                Err(e) => {
+                    self.browser_error = Some(format!(
+                        "無法啟動內嵌瀏覽器，請確認已安裝 Microsoft Edge WebView2 執行階段：{e:#}"
+                    ));
                 }
             }
-        };
-        // ponytail: Linux 的 WebKitGTK 需要 GTK 事件迴圈，與 GPUI 不相容；先沿用系統瀏覽器。
+        }
         #[cfg(not(windows))]
-        let open = {
-            let _ = runtime;
-            |_: &ClickEvent, _: &mut Window, cx: &mut App| cx.open_url(codes::TOPUP)
-        };
+        let _ = window;
+        cx.notify();
+    }
+
+    /// 儲值中心頁無法內嵌時的替代內容：改用系統瀏覽器開啟。
+    // ponytail: Linux 的 WebKitGTK 需要 GTK 事件迴圈，與 GPUI 不相容；先沿用系統瀏覽器。
+    fn topup_page(&self, p: &Palette) -> Div {
+        card(p, "儲值中心")
+            .when_some(self.browser_error.clone(), |d, e| {
+                d.child(div().text_sm().text_color(p.warn).child(e))
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child("儲值與購買需要你自己在網頁上操作，程式不會代為付款。"),
+            )
+            .child(div().flex().child(pressable(
+                p,
+                "topup-system",
+                "以系統瀏覽器開啟",
+                true,
+                true,
+                |_, _, cx| cx.open_url(codes::TOPUP),
+            )))
+    }
+
+    /// 儲值中心捷徑；付款由使用者在網頁自行完成。
+    fn topup_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         card(p, "儲值中心")
             .child(
                 div()
@@ -618,7 +671,7 @@ impl Dashboard {
                 "開啟儲值中心",
                 false,
                 true,
-                open,
+                cx.listener(|this, _, window, cx| this.show(Page::Topup, window, cx)),
             )))
     }
 
@@ -877,7 +930,7 @@ impl Dashboard {
                             .flex_col()
                             .gap_4()
                             .child(self.code_card(m, p, cx))
-                            .child(Self::topup_card(r, p))
+                            .child(self.topup_card(p, cx))
                             .child(account),
                     ),
             )
@@ -956,7 +1009,7 @@ impl Dashboard {
                                 r,
                                 p,
                                 name,
-                                "時",
+                                Label::After("時"),
                                 task.time.format("%H").to_string(),
                                 &format!("{key}-hour"),
                                 [Action::HourDown(job), Action::HourUp(job)],
@@ -965,7 +1018,7 @@ impl Dashboard {
                                 r,
                                 p,
                                 name,
-                                "分",
+                                Label::After("分"),
                                 task.time.format("%M").to_string(),
                                 &format!("{key}-minute"),
                                 [Action::MinuteDown(job), Action::MinuteUp(job)],
@@ -975,7 +1028,7 @@ impl Dashboard {
                                     r,
                                     p,
                                     name,
-                                    "抽獎張數",
+                                    Label::Before("抽獎張數"),
                                     s.tickets.to_string(),
                                     "lottery-tickets",
                                     [Action::TicketsDown, Action::TicketsUp],
@@ -1216,13 +1269,25 @@ impl Render for Dashboard {
         let runtime = self.runtime.clone();
         let m = runtime.model();
         let glass = m.settings.glass;
-        if self.glass != Some(glass) {
-            window.set_background_appearance(if glass {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            });
-            self.glass = Some(glass);
+        #[cfg(windows)]
+        let embedded = self.page == Page::Topup && self.browser.is_some();
+        #[cfg(not(windows))]
+        let embedded = false;
+        // GPUI 的畫面疊在 WebView 子視窗之上；不透明背景會蓋住網頁，顯示內嵌瀏覽器時改用透明背景。
+        let background = if glass {
+            WindowBackgroundAppearance::Blurred
+        } else if embedded {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
+        if self.background != Some(background) {
+            window.set_background_appearance(background);
+            self.background = Some(background);
+        }
+        #[cfg(windows)]
+        if let Some(browser) = &mut self.browser {
+            browser.sync(crate::browser::content(window, SIDEBAR), embedded);
         }
         let p = Palette::new(
             m.settings.theme,
@@ -1232,61 +1297,80 @@ impl Render for Dashboard {
         );
         let page = match self.page {
             Page::Overview => self.overview(&m, &p, cx),
+            Page::Topup => self.topup_page(&p),
             Page::Log => Self::log(&m, &p),
             Page::Settings => self.settings(&m, &p),
         };
         let sidebar = self.sidebar(&m, &p, cx);
         let scroll = &self.scroll[self.page as usize];
-        div()
+        #[cfg(windows)]
+        let bar = self
+            .browser
+            .as_ref()
+            .filter(|_| embedded)
+            .map(|browser| div().bg(p.bg).child(browser.bar(&p)));
+        #[cfg(not(windows))]
+        let bar: Option<Div> = None;
+        let root = div()
             .flex()
             .size_full()
             .font_family(FONT)
-            .bg(p.bg)
             .text_color(p.text)
-            .child(sidebar)
+            .when(!embedded, |d| d.bg(p.bg))
             .child(
                 div()
-                    .relative()
-                    .flex_1()
                     .h_full()
-                    .child(
-                        div()
-                            .id(("content", self.page as usize))
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(scroll)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_4()
-                                    .p_6()
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(self.page.label()),
-                                    )
-                                    .when(!m.notice.is_empty(), |d| {
-                                        d.child(banner(m.notice.clone(), p.warn, p.warn_soft))
-                                    })
-                                    .child(page),
-                            ),
-                    )
-                    .child(
-                        Scrollbar::vertical(scroll)
-                            .mode(ScrollbarMode::Always)
-                            .styles(|s| {
-                                s.thumb(|t| t.bg(p.muted).radius(px(3.)))
-                                    .thumb_hover(|t| t.bg(p.accent).radius(px(4.)))
-                                    .thumb_active(|t| t.bg(p.accent).radius(px(4.)))
-                            }),
-                    ),
-            )
+                    .flex_shrink_0()
+                    .when(embedded, |d| d.bg(p.bg))
+                    .child(sidebar),
+            );
+        // 內嵌瀏覽器：右側只畫分頁列，其餘留給 WebView。
+        if let Some(bar) = bar {
+            return root.child(div().flex_1().h_full().flex().flex_col().child(bar));
+        }
+        root.child(
+            div()
+                .relative()
+                .flex_1()
+                .h_full()
+                .child(
+                    div()
+                        .id(("content", self.page as usize))
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .p_6()
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.page.label()),
+                                )
+                                .when(!m.notice.is_empty(), |d| {
+                                    d.child(banner(m.notice.clone(), p.warn, p.warn_soft))
+                                })
+                                .child(page),
+                        ),
+                )
+                .child(
+                    Scrollbar::vertical(scroll)
+                        .mode(ScrollbarMode::Always)
+                        .styles(|s| {
+                            s.thumb(|t| t.bg(p.muted).radius(px(3.)))
+                                .thumb_hover(|t| t.bg(p.accent).radius(px(4.)))
+                                .thumb_active(|t| t.bg(p.accent).radius(px(4.)))
+                        }),
+                ),
+        )
     }
 }
 
-/// 主視窗；另有儲值中心視窗時，用它找回主視窗。
+/// 主視窗；從系統匣重新開啟時用它找回已開啟的視窗。
 struct MainWindow(AnyWindowHandle);
 impl Global for MainWindow {}
 
@@ -1302,7 +1386,8 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(920.), px(660.)),
+                // 儲值頁的版面約需 920 寬，加上左側欄。
+                size(px(1120.), px(760.)),
                 cx,
             ))),
             window_min_size: Some(size(px(640.), px(480.))),
@@ -1319,7 +1404,12 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
                 page: Page::Overview,
                 scroll: Default::default(),
                 copied: None,
-                glass: None,
+                background: None,
+                #[cfg(windows)]
+                browser: None,
+                browser_error: None,
+                #[cfg(windows)]
+                _poll: None,
                 _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             })
         },
