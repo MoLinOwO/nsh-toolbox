@@ -16,12 +16,14 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
-            archive: nsh-benefits-windows-x64.zip
+            desktop_archive: nsh-toolbox-desktop-windows-x64.zip
+            cli_archive: nsh-toolbox-cli-windows-x64.zip
             app: nsh-benefits-app-windows-x64.exe
             cli: nsh-benefits-windows-x64.exe
             checksums: SHA256SUMS-windows-x64.txt
           - platform: ubuntu-22.04
-            archive: nsh-benefits-linux-x64.tar.gz
+            desktop_archive: nsh-toolbox-desktop-linux-x64.tar.gz
+            cli_archive: nsh-toolbox-cli-linux-x64.tar.gz
             app: nsh-benefits-app-linux-x64
             cli: nsh-benefits-linux-x64
             checksums: SHA256SUMS-linux-x64.txt
@@ -55,13 +57,16 @@ jobs:
       - name: Build
         run: cargo build --workspace --release --locked
 
+      # 桌面版與 CLI 版分開打包；單獨執行檔與 SHA256SUMS 檔名不變，供自動更新使用。
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/nsh-benefits.exe, target/release/nsh-benefits-app.exe, README.md dist/
-          Compress-Archive -Path dist/* -DestinationPath ${{ matrix.archive }}
+          New-Item -ItemType Directory desktop, cli | Out-Null
+          Copy-Item target/release/nsh-benefits-app.exe, README.md desktop/
+          Copy-Item target/release/nsh-benefits.exe, README.md cli/
+          Compress-Archive -Path desktop/* -DestinationPath ${{ matrix.desktop_archive }}
+          Compress-Archive -Path cli/* -DestinationPath ${{ matrix.cli_archive }}
           Copy-Item target/release/nsh-benefits-app.exe '${{ matrix.app }}'
           Copy-Item target/release/nsh-benefits.exe '${{ matrix.cli }}'
           @('${{ matrix.app }}', '${{ matrix.cli }}') | ForEach-Object {
@@ -72,18 +77,21 @@ jobs:
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          mkdir dist
-          cp target/release/nsh-benefits target/release/nsh-benefits-app README.md dist/
-          tar -czf ${{ matrix.archive }} -C dist .
+          mkdir desktop cli
+          cp target/release/nsh-benefits-app README.md desktop/
+          cp target/release/nsh-benefits README.md cli/
+          tar -czf ${{ matrix.desktop_archive }} -C desktop .
+          tar -czf ${{ matrix.cli_archive }} -C cli .
           cp target/release/nsh-benefits-app '${{ matrix.app }}'
           cp target/release/nsh-benefits '${{ matrix.cli }}'
           sha256sum '${{ matrix.app }}' '${{ matrix.cli }}' > '${{ matrix.checksums }}'
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.archive }}
+          name: ${{ matrix.desktop_archive }}
           path: |
-            ${{ matrix.archive }}
+            ${{ matrix.desktop_archive }}
+            ${{ matrix.cli_archive }}
             ${{ matrix.app }}
             ${{ matrix.cli }}
             ${{ matrix.checksums }}
@@ -94,7 +102,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            ${{ matrix.archive }}
+            ${{ matrix.desktop_archive }}
+            ${{ matrix.cli_archive }}
             ${{ matrix.app }}
             ${{ matrix.cli }}
             ${{ matrix.checksums }}
