@@ -659,6 +659,12 @@ impl Model {
         });
         tasks
     }
+    /// 設定頁的任務順序：固定依任務種類，不隨時間或開關改變。
+    pub fn settings_tasks(&self) -> Vec<&Task> {
+        let mut tasks: Vec<_> = self.settings.tasks.iter().collect();
+        tasks.sort_by_key(|task| task.job);
+        tasks
+    }
     /// 把符合條件、已啟用且開放中的任務排入手動執行。
     fn queue_enabled(&mut self, wanted: impl Fn(Job) -> bool) {
         let now = SystemClock.now();
@@ -908,5 +914,14 @@ mod tests {
             .filter(|&job| job != Job::Anniversary2026)
             .collect();
         assert_eq!(order, [Job::Official, Job::Vip, Job::Discord]);
+        // 設定頁不隨時間與開關移位，連點同一個按鈕都作用在同一個任務。
+        drop(m);
+        runtime.act(Action::Toggle(Job::Official));
+        let m = runtime.model();
+        let fixed: Vec<_> = m.settings_tasks().iter().map(|t| t.job).collect();
+        assert_eq!(
+            fixed,
+            [Job::Vip, Job::Official, Job::Anniversary2026, Job::Discord]
+        );
     }
 }

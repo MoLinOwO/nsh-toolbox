@@ -483,11 +483,42 @@ impl Dashboard {
     /// 粉專兌換碼：上半部是目前狀態，下半部是說明與重新整理。
     fn code_card(&self, m: &Model, p: &Palette, cx: &mut Context<Self>) -> Div {
         let now = chrono::Utc::now().fixed_offset();
+        // 複製與開啟貼文；過期後仍保留，但複製改為次要樣式。
+        let actions = |value: String, link: String, valid: bool, cx: &mut Context<Self>| {
+            let copied = self.copied.as_deref() == Some(value.as_str());
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(pressable(
+                    p,
+                    "copy-code",
+                    "複製",
+                    valid,
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                        this.copied = Some(value.clone());
+                        cx.notify();
+                    }),
+                ))
+                .when(!link.is_empty(), |d| {
+                    d.child(pressable(
+                        p,
+                        "open-post",
+                        "開啟貼文",
+                        false,
+                        true,
+                        move |_, _, cx| cx.open_url(&link),
+                    ))
+                })
+                .when(copied, |d| {
+                    d.child(div().text_sm().text_color(p.good).child("已複製"))
+                })
+        };
         let status = match &m.history.code {
             Some(code) if code.is_valid(now) => {
-                let value = code.code.clone();
-                let copied = self.copied.as_deref() == Some(value.as_str());
-                let link = code.link.clone();
                 let left = code.deadline() - now;
                 let left = if left.num_hours() >= 1 {
                     format!("剩 {} 小時", left.num_hours())
@@ -503,7 +534,7 @@ impl Dashboard {
                             .text_2xl()
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_family("Consolas")
-                            .child(value.clone()),
+                            .child(code.code.clone()),
                     )
                     .child(
                         div()
@@ -511,43 +542,12 @@ impl Dashboard {
                             .text_color(p.good)
                             .child(format!("可用到 {}（{left}）", code.last_minute())),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(pressable(
-                                p,
-                                "copy-code",
-                                "複製",
-                                true,
-                                true,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
-                                    this.copied = Some(value.clone());
-                                    cx.notify();
-                                }),
-                            ))
-                            .when(!link.is_empty(), |d| {
-                                d.child(pressable(
-                                    p,
-                                    "open-post",
-                                    "開啟貼文",
-                                    false,
-                                    true,
-                                    move |_, _, cx| cx.open_url(&link),
-                                ))
-                            })
-                            .when(copied, |d| {
-                                d.child(div().text_sm().text_color(p.good).child("已複製"))
-                            }),
-                    )
+                    .child(actions(code.code.clone(), code.link.clone(), true, cx))
             }
             Some(code) => div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap_2()
                 .child(
                     div()
                         .text_lg()
@@ -560,7 +560,8 @@ impl Dashboard {
                         .text_sm()
                         .text_color(p.warn)
                         .child(format!("已於 {} 過期", code.last_minute())),
-                ),
+                )
+                .child(actions(code.code.clone(), code.link.clone(), false, cx)),
             None => div().text_sm().text_color(p.muted).child("還沒讀到兌換碼"),
         };
         let note = |text: &'static str| div().text_xs().text_color(p.muted).child(text);
@@ -971,7 +972,8 @@ impl Dashboard {
                 !s.paused,
                 Action::Pause,
             ))
-            .children(m.ordered_tasks().into_iter().map(|task| {
+            // 設定頁固定依任務順序排列：依時間排序會讓剛調整的那一列移位，連點時按到別的任務。
+            .children(m.settings_tasks().into_iter().map(|task| {
                 let job = task.job;
                 let name = job.name();
                 let key = job.key();
