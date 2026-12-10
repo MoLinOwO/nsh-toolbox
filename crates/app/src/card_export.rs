@@ -9,12 +9,11 @@ const WIDTH: f32 = 1000.;
 const PAD: f32 = 56.;
 /// PNG 相對 SVG 尺寸的倍率。
 const SCALE: u32 = 2;
-/// 名字、數值與段位用明體；系統沒有思源宋體時退回新細明體。
-const SERIF: &str =
-    "'Noto Serif TC', 'Noto Serif CJK TC', 'Source Han Serif TC', PMingLiU, MingLiU, serif";
-/// 簽名用楷體，像親筆寫的。
-const KAI: &str = "DFKai-SB, BiauKai, KaiTi, 'AR PL UKai TW', serif";
-const SANS: &str = "'Microsoft JhengHei UI', 'Microsoft JhengHei', 'Noto Sans CJK TC', sans-serif";
+/// 名字、數值與內文用微軟正黑體，簽名用新細明體：兩者都是 Windows 內建、收字最多的中文字體。
+/// Linux 上依序改用思源黑體、思源宋體。字體沒有的字（符號、日文、表情）由繪圖程式自動改用其他已安裝字體。
+const SANS: &str =
+    "'Microsoft JhengHei UI', 'Microsoft JhengHei', 'Noto Sans CJK TC', 'Noto Sans TC', sans-serif";
+const MING: &str = "PMingLiU, MingLiU, 'Noto Serif CJK TC', 'Noto Serif TC', serif";
 const INK: u32 = 0x0c1114;
 const TEXT: u32 = 0xf4eee0;
 const MUTED: u32 = 0x9aa5a3;
@@ -275,7 +274,7 @@ pub(crate) fn render(sheet: &Sheet) -> String {
             y,
             52.,
             TEXT,
-            SERIF,
+            SANS,
             r#"font-weight="bold""#,
             &line,
         );
@@ -334,7 +333,7 @@ pub(crate) fn render(sheet: &Sheet) -> String {
             y + 38.,
             64.,
             accent,
-            KAI,
+            MING,
             r#"fill-opacity="0.7""#,
             "「",
         );
@@ -346,7 +345,7 @@ pub(crate) fn render(sheet: &Sheet) -> String {
                 y + 30. + i as f32 * 36.,
                 24.,
                 0xe2d8c4,
-                KAI,
+                MING,
                 "",
                 line,
             );
@@ -373,7 +372,7 @@ pub(crate) fn render(sheet: &Sheet) -> String {
                 y + 60.,
                 size,
                 bright,
-                SERIF,
+                SANS,
                 r#"font-weight="bold""#,
                 value,
             );
@@ -405,7 +404,7 @@ pub(crate) fn render(sheet: &Sheet) -> String {
                 y + 60.,
                 22.,
                 TEXT,
-                SERIF,
+                SANS,
                 r#"font-weight="bold""#,
                 value,
             );
@@ -539,16 +538,20 @@ pub(crate) fn render(sheet: &Sheet) -> String {
     )
 }
 
-/// 以兩倍解析度把 SVG 繪製成 PNG；字型使用系統安裝的字型。
-fn rasterize(svg: &str) -> Result<Vec<u8>> {
+/// 以系統安裝的字體排好版面；文字在這一步就變成字形外框。
+fn layout(svg: &str) -> Result<usvg::Tree> {
     let mut options = usvg::Options::default();
     options.fontdb_mut().load_system_fonts();
-    let tree = usvg::Tree::from_str(svg, &options).context("無法解析名片圖")?;
+    usvg::Tree::from_str(svg, &options).context("無法解析名片圖")
+}
+
+/// 以兩倍解析度繪製成 PNG。
+fn rasterize(tree: &usvg::Tree) -> Result<Vec<u8>> {
     let size = tree.size().to_int_size();
     let mut pixmap = tiny_skia::Pixmap::new(size.width() * SCALE, size.height() * SCALE)
         .context("名片圖尺寸無效")?;
     resvg::render(
-        &tree,
+        tree,
         tiny_skia::Transform::from_scale(SCALE as f32, SCALE as f32),
         &mut pixmap.as_mut(),
     );
@@ -556,11 +559,12 @@ fn rasterize(svg: &str) -> Result<Vec<u8>> {
 }
 
 /// 依格式寫檔；先寫暫存檔再取代，不會留下寫到一半的檔案。
+/// SVG 也輸出排好的字形外框，不依賴開啟它的程式有沒有相同字體，顯示結果與 PNG 一致。
 pub(crate) fn save(path: &Path, format: Format, sheet: &Sheet) -> Result<()> {
-    let svg = render(sheet);
+    let tree = layout(&render(sheet))?;
     let bytes = match format {
-        Format::Svg => svg.into_bytes(),
-        Format::Png => rasterize(&svg)?,
+        Format::Svg => tree.to_string(&usvg::WriteOptions::default()).into_bytes(),
+        Format::Png => rasterize(&tree)?,
     };
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("缺少匯出目錄")?)?;
     file.write_all(&bytes)?;
@@ -612,7 +616,11 @@ mod tests {
             let bytes = std::fs::read(&path).expect("讀取");
             match format {
                 Format::Png => assert!(bytes.starts_with(b"\x89PNG")),
-                Format::Svg => assert!(bytes.starts_with(b"<svg")),
+                Format::Svg => {
+                    let svg = String::from_utf8(bytes).expect("UTF-8");
+                    assert!(svg.starts_with("<svg"));
+                    assert!(!svg.contains("<text"), "SVG 的文字要轉成外框");
+                }
             }
         }
     }
