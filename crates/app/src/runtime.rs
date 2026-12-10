@@ -252,6 +252,7 @@ impl Runtime {
         self.model.lock().expect("桌面狀態鎖遭破壞")
     }
     /// 目前保存的活動登入憑證；在內嵌瀏覽器開啟該活動頁時用來維持登入。
+    #[cfg(windows)]
     pub fn account_token(&self, site: Site) -> Option<String> {
         Store::load(&self.store)
             .ok()?
