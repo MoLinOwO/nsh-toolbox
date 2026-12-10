@@ -251,6 +251,14 @@ impl Runtime {
     pub fn model(&self) -> MutexGuard<'_, Model> {
         self.model.lock().expect("桌面狀態鎖遭破壞")
     }
+    /// 目前保存的活動登入憑證；在內嵌瀏覽器開啟該活動頁時用來維持登入。
+    pub fn account_token(&self, site: Site) -> Option<String> {
+        Store::load(&self.store)
+            .ok()?
+            .get(site)
+            .map(|session| session.account_token.clone())
+            .filter(|token| !token.is_empty())
+    }
     pub fn act(&self, action: Action) {
         let mut m = self.model();
         let result = match action {

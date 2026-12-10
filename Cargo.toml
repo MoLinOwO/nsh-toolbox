@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "crates/cli", "crates/app"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 rust-version = "1.99"
 
@@ -16,6 +16,6 @@ unwrap_used = "warn"
 dbg_macro = "warn"
 
 [profile.release]
-lto = true
-codegen-units = 1
+# thin LTO 與預設的平行編譯單元：執行檔略大，但正式建置快很多。
+lto = "thin"
 strip = true

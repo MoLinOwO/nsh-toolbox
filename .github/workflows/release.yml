@@ -1,10 +1,18 @@
 name: Release
 
+# main 的建置會存下 Rust 編譯快取；發版標籤只能讀取預設分支的快取，所以標籤建置可直接沿用，
+# 不必從頭編譯。
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*'
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 permissions:
   contents: write
@@ -38,6 +46,8 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # GPUI Kit 0.9 needs X11/Vulkan headers on Linux.
       - name: Install Linux dependencies
@@ -52,14 +62,15 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo test --workspace --locked
+          cargo test --workspace --release --locked
 
+      # 測試已用 release 設定編譯過相依套件，這一步主要是連結正式執行檔。
       - name: Build
         run: cargo build --workspace --release --locked
 
       # 桌面版與 CLI 版分開打包；單獨執行檔與 SHA256SUMS 檔名不變，供自動更新使用。
       - name: Package (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
         shell: pwsh
         run: |
           New-Item -ItemType Directory desktop, cli | Out-Null
@@ -75,7 +86,7 @@ jobs:
           } | Set-Content -LiteralPath '${{ matrix.checksums }}' -Encoding ascii
 
       - name: Package (Linux)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
         run: |
           mkdir desktop cli
           cp target/release/nsh-benefits-app README.md desktop/
@@ -87,6 +98,7 @@ jobs:
           sha256sum '${{ matrix.app }}' '${{ matrix.cli }}' > '${{ matrix.checksums }}'
 
       - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         with:
           name: ${{ matrix.desktop_archive }}
           path: |

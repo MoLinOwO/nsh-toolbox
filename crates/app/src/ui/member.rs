@@ -6,7 +6,7 @@
 //! 介面不會自己連線載入頭像網址。
 use super::{Dashboard, banner, button, chip, pressable, tone};
 use crate::{
-    card_export,
+    card_export::{self, Format},
     runtime::{Action, Model},
     schedule::Job,
     summary::Tone,
@@ -122,6 +122,7 @@ impl Options {
 #[derive(Default)]
 pub(super) struct Export {
     options: Options,
+    format: Format,
     /// 存檔視窗開啟中或正在寫檔；期間不接受再次匯出。
     busy: bool,
     /// 上次存檔的資料夾，下次從這裡開始選。
@@ -214,11 +215,15 @@ impl Benefit {
         }
     }
 
-    /// 單行文字：狀態在前，說明在後。
+    /// 匯出圖片用的單行文字：狀態在前，說明在後，省略領取時間。
     fn line(&self) -> String {
         self.status
             .iter()
-            .chain(&self.notes)
+            .chain(
+                self.notes
+                    .iter()
+                    .filter(|note| !note.starts_with("上次領取")),
+            )
             .cloned()
             .collect::<Vec<_>>()
             .join("；")
@@ -289,25 +294,6 @@ fn status_tone(status: &str) -> Tone {
         Tone::Good
     } else {
         Tone::Neutral
-    }
-}
-
-/// 把清單加進匯出列；超過上限的部分以一列說明取代。
-fn push_list(
-    rows: &mut Vec<(String, String)>,
-    title: &str,
-    prefix: &str,
-    items: Vec<(String, String)>,
-) {
-    let extra = items.len().saturating_sub(EXPORT_LIMIT);
-    rows.extend(
-        items
-            .into_iter()
-            .take(EXPORT_LIMIT)
-            .map(|(label, value)| (format!("{prefix}{label}"), value)),
-    );
-    if extra > 0 {
-        rows.push((title.to_owned(), format!("另有 {extra} 項未列出")));
     }
 }
 
@@ -383,49 +369,100 @@ impl Card<'_> {
         rows
     }
 
-    /// 匯出的列：角色身分在前，再依勾選加入簽名、角色資料、會員福利與攜友活動。
-    fn rows(&self, options: Options) -> Vec<(String, String)> {
-        let mut rows: Vec<(String, String)> = [
-            ("伺服器", self.server),
-            ("幫會", self.guild),
-            ("角色 UID", self.uid),
-            ("流派", self.school),
-            ("會員稱號", self.title),
-        ]
-        .into_iter()
-        .filter_map(|(label, value)| Some((label.to_owned(), value?.to_owned())))
-        .collect();
-        if let Some(n) = self.claimable {
-            rows.push(("可領取福利".to_owned(), format!("{n} 項")));
-        }
-        if options.signature
-            && let Some(signature) = self.signature
-        {
-            rows.push(("簽名".to_owned(), signature.to_owned()));
-        }
+    /// 匯出圖片的內容：角色身分一定放入，其餘依勾選；配色與人物圖取自角色流派。
+    fn sheet(
+        &self,
+        options: Options,
+        avatar: Option<&Arc<Image>>,
+        fallback: Accent,
+        date: String,
+    ) -> card_export::Sheet {
+        let school_accent = self.school.and_then(accent_of);
+        let accent = school_accent.unwrap_or(fallback);
+        let mut stats = Vec::new();
+        let mut ranks = Vec::new();
+        let mut details = Vec::new();
         if options.details {
-            push_list(&mut rows, "角色資料", "", self.role_rows());
+            for (label, value) in self.role_rows() {
+                let rank = label
+                    .strip_prefix("段位")
+                    .map(|play| play.trim_start_matches('・'))
+                    .filter(|_| value.chars().count() <= 12);
+                match (label.as_str(), rank) {
+                    ("會員等級", _) => {
+                        let (level, next) = value
+                            .split_once("，下一級：")
+                            .map_or((value.as_str(), None), |(level, next)| (level, Some(next)));
+                        stats.push((label.clone(), level.to_owned()));
+                        if let Some(next) = next {
+                            details.push(("下一會員等級".to_owned(), next.to_owned()));
+                        }
+                    }
+                    ("角色等級" | "累計登入" | "賽季", _) => stats.push((label, value)),
+                    (_, Some("")) => ranks.push(("段位".to_owned(), value)),
+                    (_, Some(play)) => ranks.push((play.to_owned(), value)),
+                    _ => details.push((label, value)),
+                }
+            }
+            // 數值方塊固定以角色等級開頭。
+            stats.sort_by_key(|(label, _)| {
+                ["角色等級", "會員等級", "累計登入", "賽季"]
+                    .iter()
+                    .position(|name| name == label)
+            });
         }
+        let mut sections = Vec::new();
         if options.benefits {
-            let items = self
+            let rows = self
                 .benefit_rows()
                 .into_iter()
+                .take(EXPORT_LIMIT)
                 .map(|item| {
                     let line = item.line();
                     (item.label, line)
                 })
                 .collect();
-            push_list(&mut rows, "會員福利", "福利・", items);
+            sections.push(("會員福利".to_owned(), rows));
         }
         if options.friends {
-            push_list(&mut rows, "攜友活動", "攜友・", self.friends.to_vec());
+            let rows = self.friends.iter().take(EXPORT_LIMIT).cloned().collect();
+            sections.push(("攜友活動".to_owned(), rows));
         }
-        rows
+        let tones = accent.tones();
+        card_export::Sheet {
+            name: self.name.to_owned(),
+            school: self.school.map(str::to_owned),
+            title: self.title.map(str::to_owned),
+            identity: [
+                ("伺服器", self.server),
+                ("幫會", self.guild),
+                ("UID", self.uid),
+            ]
+            .into_iter()
+            .filter_map(|(label, value)| Some((label.to_owned(), value?.to_owned())))
+            .collect(),
+            signature: self
+                .signature
+                .filter(|_| options.signature)
+                .map(str::to_owned),
+            stats,
+            ranks,
+            details,
+            sections,
+            avatar: avatar
+                .filter(|_| options.avatar)
+                .map(|image| image.bytes.clone()),
+            art: accent.art().map(|image| image.bytes.clone()),
+            icon: school_accent.map(|accent| accent.icon().bytes.clone()),
+            accent: tones.dark,
+            secondary: tones.secondary,
+            date,
+        }
     }
 }
 
-/// 存檔視窗預設的檔名：角色名稱去掉不能用在檔名的字元。
-fn file_name(name: &str) -> String {
+/// 存檔視窗預設的檔名：角色名稱去掉不能用在檔名的字元，再加上格式的副檔名。
+fn file_name(name: &str, extension: &str) -> String {
     let clean: String = name
         .chars()
         .filter(|c| !c.is_control() && !r#"\/:*?"<>|"#.contains(*c))
@@ -433,22 +470,23 @@ fn file_name(name: &str) -> String {
         .collect();
     let clean = clean.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if clean.is_empty() {
-        "角色名片.svg".to_owned()
+        format!("角色名片.{extension}")
     } else {
-        format!("{clean}-角色名片.svg")
+        format!("{clean}-角色名片.{extension}")
     }
 }
 
-/// 存檔視窗不限副檔名；不是 .svg 就補上，並回報有沒有改檔名（改過的檔名系統沒有確認過覆寫）。
-fn with_svg(path: PathBuf) -> (PathBuf, bool) {
+/// 存檔視窗不限副檔名；副檔名不符就補上，並回報有沒有改檔名（改過的檔名系統沒有確認過覆寫）。
+fn with_extension(path: PathBuf, extension: &str) -> (PathBuf, bool) {
     if path
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
     {
         return (path, false);
     }
     let mut name = path.into_os_string();
-    name.push(".svg");
+    name.push(".");
+    name.push(extension);
     (PathBuf::from(name), true)
 }
 
@@ -1256,7 +1294,7 @@ impl Dashboard {
             .pt_3()
             .border_t_1()
             .border_color(p.border)
-            .child(heading("匯出名片圖片（SVG）"))
+            .child(heading("匯出角色名片"))
             .child(div().text_xs().text_color(p.muted).child(
                 "角色名稱、伺服器、幫會、UID 與流派一定會放進圖片，其他內容可以點選加入或移除。",
             ))
@@ -1266,6 +1304,16 @@ impl Dashboard {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .child(div().text_xs().text_color(p.muted).child("格式"))
+                    .children(Format::ALL.map(|format| self.export_format(p, format, cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_xs().text_color(p.muted).child("內容"))
                     .children(choices)
                     .child(pressable(
                         p,
@@ -1279,6 +1327,41 @@ impl Dashboard {
             .children(result)
     }
 
+    /// 匯出格式的單選標籤。
+    fn export_format(&self, p: &Palette, format: Format, cx: &Context<Self>) -> Stateful<Div> {
+        let on = self.export.format == format;
+        let (fg, bg) = if on {
+            (p.on_accent, p.accent)
+        } else {
+            (p.muted, p.neutral_soft)
+        };
+        let focus = p.text;
+        let id = format!("export-format-{}", format.extension());
+        div()
+            .id(SharedString::from(id.clone()))
+            .role(Role::RadioButton)
+            .aria_label(format.label())
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .accessibility_id(SharedString::from(id))
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .text_xs()
+            .bg(bg)
+            .text_color(fg)
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .hover(|s| s.opacity(0.85))
+            .focus(move |s| s.border_color(focus))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.export.format = format;
+                cx.notify();
+            }))
+            .child(format.label())
+    }
     /// 匯出內容的勾選標籤：選取時以主題色顯示並加上勾號。
     fn export_choice(&self, p: &Palette, part: Part, cx: &Context<Self>) -> Stateful<Div> {
         let on = self.export.options.on(part);
@@ -1323,42 +1406,39 @@ impl Dashboard {
         if self.export.busy {
             return;
         }
-        let options = self.export.options;
+        let (options, format) = (self.export.options, self.export.format);
         let runtime = self.runtime.clone();
         let m = runtime.model();
+        let date = chrono::Utc::now()
+            .with_timezone(&taipei())
+            .format("%Y-%m-%d")
+            .to_string();
         let prepared = current(&m).map(|card| {
-            let avatar = options.avatar.then(|| m.avatar.clone()).flatten();
-            (card.name.to_owned(), card.rows(options), avatar)
+            let sheet = card.sheet(options, m.avatar.as_ref(), m.effective_accent(), date);
+            (card.name.to_owned(), sheet)
         });
         drop(m);
-        let Some((name, rows, avatar)) = prepared else {
+        let Some((name, sheet)) = prepared else {
             self.export.note = Some(Err("目前沒有可匯出的名片，請先更新名片。".to_owned()));
             cx.notify();
             return;
         };
         let dir = self.export.dir.clone().unwrap_or_else(home);
-        let file = file_name(&name);
+        let file = file_name(&name, format.extension());
         let picked = cx.prompt_for_new_path(&dir, Some(file.as_str()));
         self.export.busy = true;
         self.export.note = None;
         cx.spawn(async move |this, cx| {
             let note = match picked.await {
                 Ok(Ok(Some(path))) => {
-                    let (path, renamed) = with_svg(path);
+                    let (path, renamed) = with_extension(path, format.extension());
                     if renamed && path.exists() {
                         Some(Err(format!("已有同名檔案，未覆寫：{}", path.display())))
                     } else {
                         let target = path.clone();
                         let saved = cx
                             .background_executor()
-                            .spawn(async move {
-                                card_export::save(
-                                    &target,
-                                    &name,
-                                    &rows,
-                                    avatar.as_deref().map(|image| image.bytes.as_slice()),
-                                )
-                            })
+                            .spawn(async move { card_export::save(&target, format, &sheet) })
                             .await;
                         Some(saved.map(|()| path).map_err(|e| format!("匯出失敗：{e:#}")))
                     }
@@ -1488,60 +1568,98 @@ mod tests {
     }
 
     #[test]
-    fn export_always_has_identity_and_follows_choices() {
-        let details = [pair("會員等級", "4"), pair("所屬幫會", "清風寨")];
-        let benefits: Vec<_> = (0..EXPORT_LIMIT + 3)
-            .map(|i| pair(&format!("權益{i}"), "狀態：已領取"))
-            .collect();
+    fn export_sheet_always_has_identity_and_follows_choices() {
+        let details = [
+            pair("會員等級", "4"),
+            pair("下一會員等級", "臥看千山"),
+            pair("累計登入天數", "650"),
+            pair("角色等級（登入資料）", "87"),
+            pair("段位・副本", "宗師三階（等級 1，子等級 3）"),
+            pair("名片稱謂", "金蘭宿契"),
+        ];
+        let benefits = [pair(
+            "日禮包",
+            "類型：日禮包；狀態：已領取；獎勵：交子×5000",
+        )];
         let friends = [pair("本期活動", "進行中")];
         let card = card(&details, &benefits, &friends);
-        let rows = card.rows(Options::default());
+        let sheet = card.sheet(
+            Options::default(),
+            None,
+            Accent::default(),
+            "2026-12-10".into(),
+        );
         assert_eq!(
-            rows[..6].to_vec(),
+            sheet.identity,
             [
                 pair("伺服器", "緣定今生"),
                 pair("幫會", "清風寨"),
-                pair("角色 UID", "20481024"),
-                pair("流派", "素問"),
-                pair("會員稱號", "把酒臨風"),
-                pair("可領取福利", "1 項"),
+                pair("UID", "20481024")
             ]
         );
-        assert!(rows.contains(&pair("會員等級", "4 級")));
-        assert_eq!(rows.iter().filter(|(_, v)| v == "清風寨").count(), 1);
         assert_eq!(
-            rows.iter().filter(|(l, _)| l.starts_with("福利・")).count(),
-            EXPORT_LIMIT
+            sheet.stats,
+            [
+                pair("角色等級", "87"),
+                pair("會員等級", "4 級"),
+                pair("累計登入", "650 天")
+            ]
         );
-        assert!(rows.contains(&pair("福利・權益0", "已領取")));
-        assert!(rows.contains(&pair("會員福利", "另有 3 項未列出")));
-        assert!(rows.contains(&pair("攜友・本期活動", "進行中")));
+        assert_eq!(sheet.ranks, [pair("副本", "宗師三階")]);
+        assert_eq!(
+            sheet.details,
+            [
+                pair("下一會員等級", "臥看千山"),
+                pair("名片稱謂", "金蘭宿契")
+            ]
+        );
+        assert_eq!(
+            sheet.sections,
+            [
+                (
+                    "會員福利".to_owned(),
+                    vec![pair("日禮包", "已領取；獎勵：交子×5000")]
+                ),
+                ("攜友活動".to_owned(), vec![pair("本期活動", "進行中")]),
+            ]
+        );
+        assert_eq!(sheet.signature.as_deref(), Some("清風徐來"));
+        assert!(sheet.icon.is_some(), "流派有對應主題時放入流派圖示");
+
         let mut none = Options::default();
         for part in Part::ALL {
             none.flip(part);
         }
-        assert_eq!(rows[..6].to_vec(), card.rows(none));
+        let bare = card.sheet(none, None, Accent::default(), String::new());
+        assert_eq!(bare.identity, sheet.identity, "角色身分一定匯出");
+        assert!(
+            bare.signature.is_none()
+                && bare.stats.is_empty()
+                && bare.ranks.is_empty()
+                && bare.details.is_empty()
+                && bare.sections.is_empty()
+        );
     }
 
     #[test]
-    fn save_path_and_file_name_are_safe() {
+    fn save_path_and_file_name_follow_the_format() {
         assert_eq!(
-            with_svg(PathBuf::from("a.SVG")),
-            (PathBuf::from("a.SVG"), false)
+            with_extension(PathBuf::from("a.PNG"), "png"),
+            (PathBuf::from("a.PNG"), false)
         );
         assert_eq!(
-            with_svg(PathBuf::from("名片")),
+            with_extension(PathBuf::from("名片"), "svg"),
             (PathBuf::from("名片.svg"), true)
         );
         assert_eq!(
-            with_svg(PathBuf::from("名片.txt")),
-            (PathBuf::from("名片.txt.svg"), true)
+            with_extension(PathBuf::from("名片.txt"), "png"),
+            (PathBuf::from("名片.txt.png"), true)
         );
-        assert_eq!(file_name("某某"), "某某-角色名片.svg");
+        assert_eq!(file_name("某某", "png"), "某某-角色名片.png");
         assert_eq!(
-            file_name(r#"a/b\c:d*e?f"g<h>i|j"#),
+            file_name(r#"a/b\c:d*e?f"g<h>i|j"#, "svg"),
             "abcdefghij-角色名片.svg"
         );
-        assert_eq!(file_name(" . "), "角色名片.svg");
+        assert_eq!(file_name(" . ", "png"), "角色名片.png");
     }
 }

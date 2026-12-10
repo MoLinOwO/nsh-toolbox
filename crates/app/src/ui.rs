@@ -400,6 +400,16 @@ impl Dashboard {
         {
             self.show(Page::Topup, window, cx);
             if let Some(browser) = &mut self.browser {
+                // 官網活動頁先帶入綁定時保存的登入，開啟後就是登入狀態。
+                let token = nsh_benefits_core::Site::ALL
+                    .into_iter()
+                    .find(|site| site.page() == url)
+                    .and_then(|site| self.runtime.account_token(site));
+                if let Some(token) = token
+                    && let Err(e) = browser.sign_in(&token)
+                {
+                    eprintln!("無法帶入官網登入：{e}");
+                }
                 match browser.open(url) {
                     Ok(()) => return,
                     Err(e) => eprintln!("無法在內嵌瀏覽器開啟分頁：{e}"),

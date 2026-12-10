@@ -9,6 +9,7 @@ use gpui_kit::{
     App, ClickEvent, Div, ElementId, FontWeight, Role, ScrollHandle, SharedString, Stateful,
     Window, div, point, prelude::*, px,
 };
+use nsh_benefits_core::ACCOUNT_COOKIE;
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
@@ -306,6 +307,26 @@ impl Browser {
     pub fn open(&mut self, url: &str) -> Result<()> {
         let builder = WebViewBuilder::new_with_web_context(&mut self.context).with_url(url);
         open_tab(&self.tabs, self.parent, builder)?;
+        Ok(())
+    }
+
+    /// 寫入官網活動的登入 cookie（與網站自己設定的屬性相同），之後開啟的活動頁會直接是登入狀態。
+    /// 所有分頁共用同一份 WebView2 設定檔，所以寫在任一分頁即可。
+    pub fn sign_in(&self, account_token: &str) -> Result<()> {
+        // wry 以 cookie::Cookie::domain() 取網域，而它會去掉開頭的一個點；多放一個點，
+        // 交給 WebView2 的才是 .swordofjustice.com（含 api 子網域），網站登出時也能一併清除。
+        // ponytail: 依賴 wry 0.58 的這個轉換；升級 wry 後需確認 cookie 網域仍是 .swordofjustice.com。
+        let cookie = wry::cookie::Cookie::build((ACCOUNT_COOKIE, account_token))
+            .domain("..swordofjustice.com")
+            .path("/")
+            .secure(true)
+            .http_only(true)
+            .build();
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.list.first() else {
+            bail!("內嵌瀏覽器沒有分頁");
+        };
+        tab.view.set_cookie(&cookie)?;
         Ok(())
     }
 
