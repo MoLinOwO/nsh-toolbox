@@ -7,17 +7,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use nsh_benefits_core::taipei;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempPath};
 
-/// 最新正式版的網頁；GitHub 以轉址告知最新標籤。走網頁而不呼叫 API，
-/// 不受匿名 API 每個 IP 每小時 60 次的上限影響（超過時 API 回 403）。
-const LATEST_RELEASE: &str = "https://github.com/MoLinOwO/nsh-toolbox/releases/latest";
-/// 轉址目標裡標籤前面的路徑。
-const TAG_PATH: &str = "/MoLinOwO/nsh-toolbox/releases/tag/";
-/// 發行資產的下載位置，後面接標籤與檔名。
-const DOWNLOAD_BASE: &str = "https://github.com/MoLinOwO/nsh-toolbox/releases/download";
+const LATEST_RELEASE: &str = "https://api.github.com/repos/MoLinOwO/nsh-toolbox/releases/latest";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const UPDATE_LOCK: &str = ".nsh-benefits-update.lock";
@@ -50,13 +46,25 @@ struct Platform {
     checksums: &'static str,
 }
 
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+}
+
 /// 已確認比目前版本更新、含本平台應用程式資產的發行版本。
 #[derive(Debug, Clone)]
 pub(crate) struct Available {
     /// 去除標籤中的 `v` 前綴後顯示的版本。
     pub(crate) version: String,
     app_url: String,
-    cli_url: String,
+    cli_url: Option<String>,
     checksums_url: String,
 }
 
@@ -68,47 +76,54 @@ pub(crate) fn current_version() -> &'static str {
 /// 查詢 GitHub 最新正式版，只有版本較新時才回傳更新資訊。
 ///
 /// # Errors
-/// 連線、轉址目標、版本格式有問題時回傳錯誤。
+/// 連線、回應格式、版本格式或必要資產有問題時回傳錯誤。
 pub(crate) fn check() -> Result<Option<Available>> {
     let platform = PLATFORM.context("此平台沒有自動更新資產")?;
-    match latest_tag().context("查詢最新版本失敗")? {
-        Some(tag) => select_release(&tag, current_version(), platform),
-        None => Ok(None),
-    }
-}
-
-/// 不跟隨 /releases/latest 的轉址，從 Location 取出最新正式版的標籤。
-/// 還沒有任何正式版時 GitHub 回 404，視為沒有新版本。
-fn latest_tag() -> Result<Option<String>> {
-    let response = match agent(0).get(LATEST_RELEASE).call() {
-        Ok(response) => response,
-        Err(ureq::Error::StatusCode(404)) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(
-        response.status().is_redirection(),
-        "GitHub 沒有轉址到最新版本（HTTP {}）",
-        response.status()
-    );
-    let location = response
-        .headers()
-        .get("location")
-        .and_then(|value| value.to_str().ok())
-        .context("GitHub 沒有提供最新版本的位置")?;
-    tag_from_location(location)
-}
-
-/// 轉址目標是 /releases/tag/<標籤> 時取出標籤；轉到其他頁面時視為沒有正式版。
-fn tag_from_location(location: &str) -> Result<Option<String>> {
-    let path = location
-        .strip_prefix("https://github.com")
-        .unwrap_or(location);
-    let Some(tag) = path.strip_prefix(TAG_PATH) else {
+    // 不把 HTTP 錯誤碼當成例外，才能讀到額度用完時的 x-ratelimit-* 回應標頭。
+    let response = agent(false)
+        .get(LATEST_RELEASE)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .context("查詢最新版本失敗")?;
+    let status = response.status().as_u16();
+    // 還沒有任何正式版時 GitHub 回 404，視為沒有新版本。
+    if status == 404 {
         return Ok(None);
+    }
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
     };
-    // 標籤會組成下載網址，先確認是 vX.Y.Z。
-    parse_version(tag)?;
-    Ok(Some(tag.to_owned()))
+    if status == 429 || (status == 403 && header("x-ratelimit-remaining").as_deref() == Some("0")) {
+        let reset = header("x-ratelimit-reset").and_then(|value| value.parse().ok());
+        bail!(rate_limit_message(reset));
+    }
+    ensure!(
+        response.status().is_success(),
+        "查詢最新版本失敗：GitHub API 回應 HTTP {status}"
+    );
+    let mut body = Vec::new();
+    read_body(response, &mut body)?;
+    let release = serde_json::from_slice(&body).context("無法解析 GitHub 發行資訊")?;
+    select_release(release, current_version(), platform)
+}
+
+/// GitHub API 匿名查詢額度用完時的說明：限制來自 GitHub、以對外 IP 計算，並附上恢復時間。
+fn rate_limit_message(reset: Option<i64>) -> String {
+    let when = reset
+        .and_then(|reset| chrono::DateTime::from_timestamp(reset, 0))
+        .map(|at| at.with_timezone(&taipei()).format("%H:%M").to_string());
+    let retry = match when {
+        Some(when) => format!("約 {when}（台北時間）恢復"),
+        None => "約一小時內恢復".to_owned(),
+    };
+    format!(
+        "GitHub API 查詢次數已達上限，{retry}。這是 GitHub 對未登入查詢的限制：同一個對外 IP 每小時最多 60 次，\
+         同一網路的其他電腦或程式也共用這個額度。程式稍後會自動再試，也可以到 GitHub Releases 頁面手動下載新版。"
+    )
 }
 
 fn parse_version(tag: &str) -> Result<[u64; 3]> {
@@ -130,28 +145,45 @@ fn parse_version(tag: &str) -> Result<[u64; 3]> {
     Ok(version)
 }
 
-fn select_release(tag: &str, current: &str, platform: Platform) -> Result<Option<Available>> {
-    if parse_version(tag)? <= parse_version(current)? {
+fn select_release(
+    release: Release,
+    current: &str,
+    platform: Platform,
+) -> Result<Option<Available>> {
+    if parse_version(&release.tag_name)? <= parse_version(current)? {
         return Ok(None);
     }
-    let url = |name: &str| format!("{DOWNLOAD_BASE}/{tag}/{name}");
+
+    let mut assets = release.assets;
+    let mut take_url = |name: &str| {
+        assets
+            .iter()
+            .position(|asset| asset.name == name)
+            .map(|index| assets.swap_remove(index).browser_download_url)
+    };
     Ok(Some(Available {
-        version: tag.strip_prefix('v').unwrap_or(tag).to_owned(),
-        app_url: url(platform.app),
-        cli_url: url(platform.cli),
-        checksums_url: url(platform.checksums),
+        version: release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name)
+            .to_owned(),
+        app_url: take_url(platform.app)
+            .with_context(|| format!("缺少發行資產 {}", platform.app))?,
+        cli_url: take_url(platform.cli),
+        checksums_url: take_url(platform.checksums)
+            .with_context(|| format!("缺少發行資產 {}", platform.checksums))?,
     }))
 }
 
 pub(crate) fn http_agent() -> ureq::Agent {
-    agent(10)
+    agent(true)
 }
 
-/// 「max_redirects」為 0 時不跟隨轉址，直接回傳 3xx 回應。
-fn agent(max_redirects: u32) -> ureq::Agent {
+/// 「status_as_error」為 false 時，4xx/5xx 也回傳回應本身，方便讀取標頭。
+fn agent(status_as_error: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(true)
-        .max_redirects(max_redirects)
+        .http_status_as_error(status_as_error)
         .timeout_global(Some(REQUEST_TIMEOUT))
         .max_idle_connections(0)
         .user_agent(format!("nsh-benefits/{}", current_version()))
@@ -162,6 +194,11 @@ fn agent(max_redirects: u32) -> ureq::Agent {
 fn download(agent: &ureq::Agent, url: &str, output: &mut dyn Write) -> Result<()> {
     let response = agent.get(url).call()?;
     ensure!(response.status().is_success(), "HTTP {}", response.status());
+    read_body(response, output)
+}
+
+/// 讀取回應內容，超過 64 MiB 視為異常。
+fn read_body(response: ureq::http::Response<ureq::Body>, output: &mut dyn Write) -> Result<()> {
     let mut reader = response
         .into_body()
         .into_reader()
@@ -220,7 +257,7 @@ pub(crate) fn install(available: &Available, out: &mut dyn FnMut(&str)) -> Resul
             files.push(UpdateFile {
                 target: path,
                 asset: platform.cli,
-                url: &available.cli_url,
+                url: available.cli_url.as_deref().context("缺少 CLI 發行資產")?,
             });
         }
     }
@@ -444,41 +481,49 @@ mod tests {
     }
 
     #[test]
-    fn builds_platform_download_urls_only_for_a_newer_release() -> Result<()> {
-        let update = select_release("v0.3.0", "0.2.0", TEST_PLATFORM)?
+    fn selects_only_platform_assets_for_a_newer_release() -> Result<()> {
+        let release = || Release {
+            tag_name: "v0.3.0".into(),
+            assets: [
+                ("another-platform", "other"),
+                (TEST_PLATFORM.app, "app"),
+                (TEST_PLATFORM.cli, "cli"),
+                (TEST_PLATFORM.checksums, "sums"),
+            ]
+            .into_iter()
+            .map(|(name, url)| Asset {
+                name: name.into(),
+                browser_download_url: format!("https://example.test/{url}"),
+            })
+            .collect(),
+        };
+        let update = select_release(release(), "0.2.0", TEST_PLATFORM)?
             .context("expected a newer version")?;
         assert_eq!(update.version, "0.3.0");
-        let url = |name: &str| format!("{DOWNLOAD_BASE}/v0.3.0/{name}");
-        assert_eq!(update.app_url, url(TEST_PLATFORM.app));
-        assert_eq!(update.cli_url, url(TEST_PLATFORM.cli));
-        assert_eq!(update.checksums_url, url(TEST_PLATFORM.checksums));
-        assert!(select_release("v0.3.0", "0.3.0", TEST_PLATFORM)?.is_none());
-        assert!(select_release("v0.3.0", "0.3.1", TEST_PLATFORM)?.is_none());
+        assert_eq!(update.app_url, "https://example.test/app");
+        assert_eq!(update.cli_url.as_deref(), Some("https://example.test/cli"));
+        assert_eq!(update.checksums_url, "https://example.test/sums");
+        assert!(select_release(release(), "0.3.0", TEST_PLATFORM)?.is_none());
+        assert!(select_release(release(), "0.3.1", TEST_PLATFORM)?.is_none());
+        let mut missing = release();
+        missing
+            .assets
+            .retain(|asset| asset.name != TEST_PLATFORM.app);
+        assert!(select_release(missing, "0.2.0", TEST_PLATFORM).is_err());
         Ok(())
     }
 
     #[test]
-    fn reads_the_tag_from_the_latest_release_redirect() -> Result<()> {
-        let tag = |location: &str| tag_from_location(location);
-        assert_eq!(
-            tag("https://github.com/MoLinOwO/nsh-toolbox/releases/tag/v0.4.2")?.as_deref(),
-            Some("v0.4.2")
+    fn rate_limit_message_names_the_source_and_reset_time() {
+        // 2026-12-10 18:40:10 台北時間。
+        let message = rate_limit_message(Some(1_796_899_210));
+        assert!(message.contains("約 18:40（台北時間）恢復"), "{message}");
+        assert!(
+            message.contains("同一個對外 IP 每小時最多 60 次"),
+            "{message}"
         );
-        assert_eq!(
-            tag("/MoLinOwO/nsh-toolbox/releases/tag/v1.10.0")?.as_deref(),
-            Some("v1.10.0")
-        );
-        assert_eq!(
-            tag("https://github.com/MoLinOwO/nsh-toolbox/releases")?,
-            None
-        );
-        for bad in ["v0.4.2/../../x", "v0.4.2?x=1", "latest"] {
-            assert!(
-                tag(&format!("https://github.com{TAG_PATH}{bad}")).is_err(),
-                "accepted {bad}"
-            );
-        }
-        Ok(())
+        assert!(message.contains("GitHub Releases"), "{message}");
+        assert!(rate_limit_message(None).contains("約一小時內恢復"));
     }
 
     #[test]
