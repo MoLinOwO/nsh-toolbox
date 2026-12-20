@@ -200,3 +200,8 @@ cargo build --release --workspace                       # 產生 target/release 
 工具鏈由 `rust-toolchain.toml` 固定為 Rust 1.99.1。程式分為 `crates/core`（活動 API、登入、領獎、抽獎、瀏覽器擷取）、`crates/cli`（指令列）與 `crates/app`（GPUI 桌面程式、主題、系統匣與自動更新）。Linux 編譯桌面程式需要 X11、Vulkan 與 D-Bus 開發套件，清單見 [.github/workflows/release.yml](.github/workflows/release.yml)。
 
 版本號寫在根目錄 `Cargo.toml` 的 `[workspace.package] version`。發版時先改版本號並提交，再推送同版本的 `v*` 標籤（例如 `v0.3.1`），CI 會建置兩個平台的壓縮檔、單獨執行檔與 SHA-256 清單並發布 Release。推送到 main 時 CI 也會測試並保存編譯快取，發版標籤沿用這份快取，不必從頭編譯；已安裝的桌面程式會在下次檢查時自動更新。標籤必須是 `vX.Y.Z` 三段數字。
+
+
+## 授權
+
+本專案自有程式碼依 [MITNC-1.0](LICENSE) 授權。官方遊戲素材、第三方素材及其既有授權依原權利人規定。
