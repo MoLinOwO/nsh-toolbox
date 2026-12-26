@@ -112,7 +112,12 @@ jobs:
       - name: Read release notes from annotated tag
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
-        run: git for-each-ref --format='%(contents:body)' "$GITHUB_REF" > release-notes.md
+        run: |
+          # checkout 可能只取回 commit，另取附註標籤以保留發版說明。
+          git fetch --depth=1 --no-tags origin "$GITHUB_REF:refs/release/notes"
+          test "$(git rev-parse 'refs/release/notes^{}')" = "$(git rev-parse HEAD)"
+          git for-each-ref --format='%(contents:body)' refs/release/notes > release-notes.md
+          grep -q '[^[:space:]]' release-notes.md
 
       - name: Publish release assets
         if: startsWith(github.ref, 'refs/tags/')
