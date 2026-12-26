@@ -36,20 +36,40 @@ pub(crate) const FONT: &str = "Microsoft JhengHei UI";
 #[cfg(not(windows))]
 pub(crate) const FONT: &str = "Noto Sans CJK TC";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Page {
     Overview,
     Topup,
+    Account,
+    Guild,
     Log,
     Settings,
 }
 
 impl Page {
-    const ALL: [Self; 4] = [Self::Overview, Self::Topup, Self::Log, Self::Settings];
+    const ALL: [Self; 6] = [
+        Self::Overview,
+        Self::Topup,
+        Self::Account,
+        Self::Guild,
+        Self::Log,
+        Self::Settings,
+    ];
+
+    fn home(self) -> Option<&'static str> {
+        match self {
+            Self::Topup | Self::Account => Some(codes::TOPUP),
+            Self::Guild => Some("https://kk-community.seesomething842.chatgpt.site/"),
+            _ => None,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Overview => "總覽",
             Self::Topup => "儲值中心",
+            Self::Account => "帳號儲值",
+            Self::Guild => "幫會網站",
             Self::Log => "紀錄",
             Self::Settings => "設定",
         }
@@ -58,6 +78,8 @@ impl Page {
         match self {
             Self::Overview => "nav-overview",
             Self::Topup => "nav-topup",
+            Self::Account => "nav-account-topup",
+            Self::Guild => "kk-site",
             Self::Log => "nav-log",
             Self::Settings => "nav-settings",
         }
@@ -73,18 +95,23 @@ fn numeric_uid(uid: Option<&str>) -> Option<&str> {
 }
 
 #[cfg(any(windows, test))]
-fn topup_webview_data(profile: &Path, uid: Option<&str>) -> PathBuf {
-    match numeric_uid(uid) {
-        Some(uid) => profile.with_file_name(format!("webview-{uid}")),
-        None => profile.with_file_name("webview-unbound"),
-    }
+fn webview_data(profile: &Path, page: Page, uid: Option<&str>) -> PathBuf {
+    let prefix = match page {
+        Page::Account => "webview-account",
+        Page::Guild => "webview-guild",
+        _ => "webview",
+    };
+    profile.with_file_name(format!(
+        "{prefix}-{}",
+        numeric_uid(uid).unwrap_or("unbound")
+    ))
 }
 
 struct Dashboard {
     runtime: Arc<Runtime>,
     page: Page,
     /// 每個頁面各自的捲動位置，切換頁面時不互相影響。
-    scroll: [ScrollHandle; 4],
+    scroll: [ScrollHandle; Page::ALL.len()],
     /// 剛複製到剪貼簿的兌換碼或角色 UID，用來顯示「已複製」。
     copied: Option<String>,
     /// 會員名片是否展開成完整內容。
@@ -93,9 +120,9 @@ struct Dashboard {
     export: member::Export,
     /// 已套用到視窗的背景；霧化玻璃或內嵌瀏覽器改變時才重新套用。
     background: Option<WindowBackgroundAppearance>,
-    /// 儲值中心的內嵌瀏覽器，第一次進入該頁時建立。
+    /// 依入口分開保留分頁，避免帳號登入與角色 ID 登入互相覆蓋。
     #[cfg(windows)]
-    browser: Option<crate::browser::Browser>,
+    browsers: std::collections::BTreeMap<Page, crate::browser::Browser>,
     browser_error: Option<String>,
     #[cfg(windows)]
     _poll: Option<gpui_kit::Task<()>>,
@@ -216,13 +243,6 @@ pub(crate) fn pressable(
         .hover(|s| s.opacity(0.88))
         .focus(move |s| s.border_color(focus))
         .on_click(on_click)
-}
-
-// Google 授權使用系統瀏覽器，沿用該瀏覽器的登入狀態，不讀取或轉存憑證。
-fn account_topup(p: &Palette, id: &'static str) -> Stateful<Div> {
-    pressable(p, id, "帳號儲值 ↗", false, true, |_, _, cx| {
-        cx.open_url(codes::TOPUP)
-    })
 }
 
 fn update_text(state: &UpdateState) -> String {
@@ -347,28 +367,30 @@ impl Dashboard {
         )
     }
 
-    /// 切換頁面；第一次進入儲值中心時建立內嵌瀏覽器。
+    /// 第一次進入各網頁時建立內嵌瀏覽器，之後保留該入口的分頁。
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
         #[cfg(windows)]
-        if page == Page::Topup {
+        if let Some(home) = page.home() {
             let account_uid = self.runtime.model().account.uid.clone();
             let uid = numeric_uid(account_uid.as_deref());
             let browser_matches = self
-                .browser
-                .as_ref()
+                .browsers
+                .get(&page)
                 .is_some_and(|browser| browser.uid() == uid);
             if !browser_matches {
                 // 先釋放舊 WebContext，避免不同 UID 共用登入狀態或鎖定資料目錄。
-                self.browser = None;
+                self.browsers.remove(&page);
                 match crate::browser::Browser::new(
                     window,
-                    topup_webview_data(&self.runtime.paths.profile, uid),
+                    webview_data(&self.runtime.paths.profile, page, uid),
                     uid,
+                    home,
+                    page == Page::Topup,
                     crate::browser::content(window, SIDEBAR),
                 ) {
                     Ok(browser) => {
-                        self.browser = Some(browser);
+                        self.browsers.insert(page, browser);
                         self.browser_error = None;
                         // 移除被關閉的分頁、更新分頁標題。
                         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
@@ -377,7 +399,7 @@ impl Dashboard {
                                     .timer(Duration::from_millis(150))
                                     .await;
                                 let alive = this.update_in(cx, |this: &mut Dashboard, _, cx| {
-                                    if this.browser.as_mut().is_some_and(|b| b.poll()) {
+                                    if this.browsers.get_mut(&this.page).is_some_and(|b| b.poll()) {
                                         cx.notify();
                                     }
                                 });
@@ -406,7 +428,7 @@ impl Dashboard {
         #[cfg(windows)]
         {
             self.show(Page::Topup, window, cx);
-            if let Some(browser) = &mut self.browser {
+            if let Some(browser) = self.browsers.get_mut(&Page::Topup) {
                 // 官網活動頁先帶入綁定時保存的登入，開啟後就是登入狀態。
                 let token = nsh_benefits_core::Site::ALL
                     .into_iter()
@@ -428,10 +450,10 @@ impl Dashboard {
         cx.open_url(url);
     }
 
-    /// 儲值中心頁無法內嵌時的替代內容：改用系統瀏覽器開啟。
+    /// 無法內嵌時由使用者選擇是否改用系統瀏覽器。
     // ponytail: Linux 的 WebKitGTK 需要 GTK 事件迴圈，與 GPUI 不相容；先沿用系統瀏覽器。
-    fn topup_page(&self, p: &Palette) -> Div {
-        card(p, "儲值中心")
+    fn browser_page(&self, p: &Palette, url: &'static str) -> Div {
+        card(p, self.page.label())
             .when_some(self.browser_error.clone(), |d, e| {
                 d.child(div().text_sm().text_color(p.warn).child(e))
             })
@@ -439,7 +461,7 @@ impl Dashboard {
                 div()
                     .text_sm()
                     .text_color(p.muted)
-                    .child("儲值與購買需要你自己在網頁上操作，程式不會代為付款。"),
+                    .child("目前無法內嵌此網頁。"),
             )
             .child(div().flex().child(pressable(
                 p,
@@ -447,12 +469,12 @@ impl Dashboard {
                 "以系統瀏覽器開啟",
                 true,
                 true,
-                |_, _, cx| cx.open_url(codes::TOPUP),
+                move |_, _, cx| cx.open_url(url),
             )))
     }
 
     /// 儲值中心捷徑；付款由使用者在網頁自行完成。
-    fn topup_card(&self, p: &Palette) -> Div {
+    fn topup_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_wrap()
@@ -465,12 +487,19 @@ impl Dashboard {
                     .text_color(p.muted)
                     .child("綁鑿禮包　週三 08:00 至週六 04:59"),
             )
-            .child(account_topup(p, "open-topup"))
+            .child(pressable(
+                p,
+                "open-topup",
+                Page::Account.label(),
+                false,
+                true,
+                cx.listener(|this, _, window, cx| this.show(Page::Account, window, cx)),
+            ))
             .child(
                 div()
                     .text_xs()
                     .text_color(p.muted)
-                    .child("在瀏覽器選「帳號」登入，若有 Google 選項即可使用。付款前請確認角色。"),
+                    .child("請選「帳號」登入。Google 可能限制內嵌登入，付款前請確認角色。"),
             )
     }
 
@@ -602,7 +631,7 @@ impl Dashboard {
                             .flex_col()
                             .gap_4()
                             .child(self.code_card(m, p, cx))
-                            .child(self.topup_card(p)),
+                            .child(self.topup_card(p, cx)),
                     ),
             )
     }
@@ -613,8 +642,17 @@ impl Render for Dashboard {
         let runtime = self.runtime.clone();
         let m = runtime.model();
         let glass = m.settings.glass;
+        if self.page == Page::Guild && !m.show_kk_site() {
+            self.page = Page::Overview;
+        }
         #[cfg(windows)]
-        let embedded = self.page == Page::Topup && self.browser.is_some();
+        let embedded = {
+            let uid = numeric_uid(m.account.uid.as_deref());
+            self.browsers.retain(|page, browser| {
+                browser.uid() == uid && (*page != Page::Guild || m.show_kk_site())
+            });
+            self.browsers.contains_key(&self.page)
+        };
         #[cfg(not(windows))]
         let embedded = false;
         // GPUI 的畫面疊在 WebView 子視窗之上；不透明背景會蓋住網頁，顯示內嵌瀏覽器時改用透明背景。
@@ -630,8 +668,8 @@ impl Render for Dashboard {
             self.background = Some(background);
         }
         #[cfg(windows)]
-        if let Some(browser) = &mut self.browser {
-            browser.sync(crate::browser::content(window, SIDEBAR), embedded);
+        for (page, browser) in &mut self.browsers {
+            browser.sync(crate::browser::content(window, SIDEBAR), *page == self.page);
         }
         let p = Palette::new(
             m.settings.theme,
@@ -641,7 +679,9 @@ impl Render for Dashboard {
         );
         let page = match self.page {
             Page::Overview => self.overview(&m, &p, cx),
-            Page::Topup => self.topup_page(&p),
+            Page::Topup | Page::Account | Page::Guild => {
+                self.browser_page(&p, self.page.home().expect("網頁入口"))
+            }
             Page::Log => Self::log(&m, &p),
             Page::Settings => self.settings(&m, &p, window, cx),
         };
@@ -649,9 +689,8 @@ impl Render for Dashboard {
         let scroll = &self.scroll[self.page as usize];
         #[cfg(windows)]
         let bar = self
-            .browser
-            .as_ref()
-            .filter(|_| embedded)
+            .browsers
+            .get(&self.page)
             .map(|browser| div().bg(p.bg).child(browser.bar(&p)));
         #[cfg(not(windows))]
         let bar: Option<Div> = None;
@@ -761,7 +800,7 @@ fn open(runtime: &Arc<Runtime>, cx: &mut App) -> Result<()> {
                 export: Default::default(),
                 background: None,
                 #[cfg(windows)]
-                browser: None,
+                browsers: Default::default(),
                 browser_error: None,
                 #[cfg(windows)]
                 _poll: None,
@@ -899,26 +938,44 @@ pub(crate) fn show_error(message: String) {
 
 #[cfg(test)]
 mod topup_browser_tests {
-    use super::topup_webview_data;
+    use super::{Page, webview_data};
     use std::path::Path;
+
+    #[test]
+    fn manual_login_and_guild_are_isolated_from_uid_login() {
+        let profile = Path::new("profile/session.json");
+        let data = |page| webview_data(profile, page, Some("123"));
+        assert_ne!(data(Page::Account), data(Page::Topup));
+        assert_ne!(data(Page::Guild), data(Page::Account));
+        assert_ne!(data(Page::Guild), data(Page::Topup));
+        assert_ne!(
+            data(Page::Account),
+            webview_data(profile, Page::Account, Some("456"))
+        );
+        assert_eq!(Page::Account.home(), Page::Topup.home());
+        assert_eq!(
+            Page::Guild.home(),
+            Some("https://kk-community.seesomething842.chatgpt.site/")
+        );
+    }
 
     #[test]
     fn webview_data_is_isolated_by_ascii_numeric_uid() {
         let profile = Path::new("profile/session.json");
         assert_eq!(
-            topup_webview_data(profile, Some("123456")),
+            webview_data(profile, Page::Topup, Some("123456")),
             Path::new("profile/webview-123456")
         );
         assert_ne!(
-            topup_webview_data(profile, Some("123456")),
-            topup_webview_data(profile, Some("654321"))
+            webview_data(profile, Page::Topup, Some("123456")),
+            webview_data(profile, Page::Topup, Some("654321"))
         );
         assert_eq!(
-            topup_webview_data(profile, Some("../outside")),
+            webview_data(profile, Page::Topup, Some("../outside")),
             Path::new("profile/webview-unbound")
         );
         assert_eq!(
-            topup_webview_data(profile, Some("１２３")),
+            webview_data(profile, Page::Topup, Some("１２３")),
             Path::new("profile/webview-unbound")
         );
     }

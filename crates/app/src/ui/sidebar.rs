@@ -1,5 +1,5 @@
 //! 左側欄：標題、導覽、流派人物圖與精簡狀態。
-use super::{Dashboard, Page, SIDEBAR, TITLE, dot, pressable, tone};
+use super::{Dashboard, Page, SIDEBAR, TITLE, dot, tone};
 use crate::{runtime::Model, theme::Palette, updater};
 use gpui_kit::{Context, Div, FontWeight, ObjectFit, Role, div, img, prelude::*, px};
 
@@ -11,7 +11,10 @@ impl Dashboard {
         let (status, status_tone) = m.status();
         // 跟隨角色流派時，人物圖與圖示也跟著角色的流派換。
         let accent = m.effective_accent();
-        let nav = Page::ALL.map(|page| {
+        let pages = Page::ALL
+            .into_iter()
+            .filter(|page| *page != Page::Guild || m.show_kk_site());
+        let nav = pages.map(|page| {
             let selected = page == self.page;
             let (focus, hover) = (p.focus, p.hover);
             div()
@@ -109,17 +112,6 @@ impl Dashboard {
                     ),
             )
             .children(nav)
-            .child(super::account_topup(p, "nav-account-topup"))
-            .when(m.show_kk_site(), |d| {
-                d.child(pressable(
-                    p,
-                    "kk-site",
-                    "幫會網站 ↗",
-                    false,
-                    true,
-                    |_, _, cx| cx.open_url("https://kk-community.seesomething842.chatgpt.site/"),
-                ))
-            })
             .child(div().flex_1().min_h_0())
             .children(art)
             .child(

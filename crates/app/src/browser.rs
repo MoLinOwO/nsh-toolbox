@@ -1,9 +1,9 @@
-//! 主視窗「儲值中心」頁的內嵌瀏覽器（Windows WebView2）。
+//! 主視窗的內嵌瀏覽器（Windows WebView2）。
 //! WebView 是主視窗的子視窗，疊在頁面內容區；分頁列由 GPUI 繪製。
 //! 網頁要求開新視窗時改開成新分頁，並沿用原頁的 WebView2 環境，
 //! 所以登入 SDK 這類依賴 window.opener 的流程照常運作。
-//! 儲值頁載入後若尚未登入，自動以已綁定角色的 UID 登入。
-use crate::{codes, theme::Palette};
+//! 僅角色 ID 儲值入口會注入自動登入腳本。
+use crate::theme::Palette;
 use anyhow::{Result, bail};
 use gpui_kit::{
     App, ClickEvent, Div, ElementId, FontWeight, Role, ScrollHandle, SharedString, Stateful,
@@ -121,6 +121,7 @@ fn open_tab(
         None => builder,
     };
     let view = builder
+        .with_visible(false)
         .with_bounds(bounds)
         .with_document_title_changed_handler({
             let (title, weak) = (title.clone(), weak.clone());
@@ -209,17 +210,15 @@ impl Glyphs {
     }
 }
 
-fn go_home(view: &WebView) -> wry::Result<()> {
-    view.load_url(codes::TOPUP)
-}
-
 /// 導覽按鈕的圖示、自動化代號、無障礙名稱與動作。代號沿用先前的文字按鈕，UI 自動化不受影響。
-type NavAction = fn(&WebView) -> wry::Result<()>;
+type NavAction = fn(&WebView, &str) -> wry::Result<()>;
 const NAV: [(Glyph, &str, &str, NavAction); 4] = [
-    (Glyph::Back, "back", "上一頁", WebView::go_back),
-    (Glyph::Forward, "forward", "下一頁", WebView::go_forward),
-    (Glyph::Reload, "reload", "重新整理", WebView::reload),
-    (Glyph::Home, "home", "儲值首頁", go_home),
+    (Glyph::Back, "back", "上一頁", |v, _| v.go_back()),
+    (Glyph::Forward, "forward", "下一頁", |v, _| {
+        v.go_forward()
+    }),
+    (Glyph::Reload, "reload", "重新整理", |v, _| v.reload()),
+    (Glyph::Home, "home", "回到首頁", WebView::load_url),
 ];
 
 /// 捲動箭頭每按一次移動的距離（邏輯像素）。
@@ -266,6 +265,7 @@ fn icon_button(
 
 pub(crate) struct Browser {
     uid: Option<String>,
+    home: &'static str,
     parent: Parent,
     tabs: Shared,
     /// 已套用到 WebView 的位置、目前分頁、分頁數與是否顯示；有變動才呼叫 Win32。
@@ -279,20 +279,30 @@ pub(crate) struct Browser {
 }
 
 impl Browser {
-    /// 在主視窗建立瀏覽器並載入儲值頁；`uid` 為已綁定角色，用來自動登入。
-    pub fn new(window: &Window, data: PathBuf, uid: Option<&str>, bounds: Rect) -> Result<Self> {
+    /// 直接載入入口首頁，避免開啟其他網站時在背景登入儲值中心。
+    pub fn new(
+        window: &Window,
+        data: PathBuf,
+        uid: Option<&str>,
+        home: &'static str,
+        login_by_uid: bool,
+        bounds: Rect,
+    ) -> Result<Self> {
         let parent = parent_of(window)?;
         let tabs: Shared = Rc::default();
         {
             let mut tabs = tabs.borrow_mut();
             tabs.bounds = bounds;
-            tabs.login = uid.map(auto_login);
+            if login_by_uid {
+                tabs.login = uid.map(auto_login);
+            }
         }
         let mut context = WebContext::new(Some(data));
-        let builder = WebViewBuilder::new_with_web_context(&mut context).with_url(codes::TOPUP);
+        let builder = WebViewBuilder::new_with_web_context(&mut context).with_url(home);
         open_tab(&tabs, parent, builder)?;
         Ok(Self {
             uid: uid.map(str::to_owned),
+            home,
             parent,
             tabs,
             applied: None,
@@ -369,7 +379,7 @@ impl Browser {
         changed || (self.strip.max_offset().x > px(0.)) != self.arrows.get()
     }
 
-    /// 讓 WebView 貼齊內容區；離開儲值中心頁時全部隱藏。
+    /// 讓 WebView 貼齊內容區；離開該入口時全部隱藏。
     pub fn sync(&mut self, bounds: Rect, visible: bool) {
         let Ok(mut tabs) = self.tabs.try_borrow_mut() else {
             return;
@@ -394,13 +404,14 @@ impl Browser {
         }
     }
 
-    /// 分頁列：上一頁、下一頁、重新整理、儲值首頁（圖示按鈕）與分頁。只剩一個分頁時不能關閉。
+    /// 分頁列：上一頁、下一頁、重新整理、回到首頁（圖示按鈕）與分頁。只剩一個分頁時不能關閉。
     /// 分頁超出寬度時可用滾輪或兩側箭頭捲動；新增、選取或關閉分頁後，目前分頁會捲進可見範圍。
     pub fn bar(&self, p: &Palette) -> Div {
+        let home = self.home;
         let nav = NAV.map(|(glyph, id, label, act)| {
             let tabs = self.tabs.clone();
             icon_button(p, self.glyphs, glyph, id, label, move |_, _, _| {
-                on_active(&tabs, act)
+                on_active(&tabs, |v| act(v, home))
             })
             .accessibility_id(id)
         });
