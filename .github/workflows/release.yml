@@ -74,8 +74,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory desktop, cli | Out-Null
-          Copy-Item target/release/nsh-benefits-app.exe, README.md desktop/
-          Copy-Item target/release/nsh-benefits.exe, README.md cli/
+          Copy-Item target/release/nsh-benefits-app.exe, README.md, LICENSE desktop/
+          Copy-Item target/release/nsh-benefits.exe, README.md, LICENSE cli/
           Compress-Archive -Path desktop/* -DestinationPath ${{ matrix.desktop_archive }}
           Compress-Archive -Path cli/* -DestinationPath ${{ matrix.cli_archive }}
           Copy-Item target/release/nsh-benefits-app.exe '${{ matrix.app }}'
@@ -89,8 +89,8 @@ jobs:
         if: runner.os == 'Linux' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
         run: |
           mkdir desktop cli
-          cp target/release/nsh-benefits-app README.md desktop/
-          cp target/release/nsh-benefits README.md cli/
+          cp target/release/nsh-benefits-app README.md LICENSE desktop/
+          cp target/release/nsh-benefits README.md LICENSE cli/
           tar -czf ${{ matrix.desktop_archive }} -C desktop .
           tar -czf ${{ matrix.cli_archive }} -C cli .
           cp target/release/nsh-benefits-app '${{ matrix.app }}'
@@ -109,10 +109,16 @@ jobs:
             ${{ matrix.checksums }}
           if-no-files-found: error
 
+      - name: Read release notes from annotated tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: git for-each-ref --format='%(contents:body)' "$GITHUB_REF" > release-notes.md
+
       - name: Publish release assets
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-notes.md
           files: |
             ${{ matrix.desktop_archive }}
             ${{ matrix.cli_archive }}

@@ -218,6 +218,13 @@ pub(crate) fn pressable(
         .on_click(on_click)
 }
 
+// Google 授權使用系統瀏覽器，沿用該瀏覽器的登入狀態，不讀取或轉存憑證。
+fn account_topup(p: &Palette, id: &'static str) -> Stateful<Div> {
+    pressable(p, id, "帳號儲值 ↗", false, true, |_, _, cx| {
+        cx.open_url(codes::TOPUP)
+    })
+}
+
 fn update_text(state: &UpdateState) -> String {
     match state {
         UpdateState::Idle => "尚未檢查".into(),
@@ -445,7 +452,7 @@ impl Dashboard {
     }
 
     /// 儲值中心捷徑；付款由使用者在網頁自行完成。
-    fn topup_card(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+    fn topup_card(&self, p: &Palette) -> Div {
         div()
             .flex()
             .flex_wrap()
@@ -458,14 +465,13 @@ impl Dashboard {
                     .text_color(p.muted)
                     .child("綁鑿禮包　週三 08:00 至週六 04:59"),
             )
-            .child(div().flex().child(pressable(
-                p,
-                "open-topup",
-                "開啟儲值中心",
-                false,
-                true,
-                cx.listener(|this, _, window, cx| this.show(Page::Topup, window, cx)),
-            )))
+            .child(account_topup(p, "open-topup"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("在瀏覽器選「帳號」登入，若有 Google 選項即可使用。付款前請確認角色。"),
+            )
     }
 
     fn overview(&self, m: &Model, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -596,7 +602,7 @@ impl Dashboard {
                             .flex_col()
                             .gap_4()
                             .child(self.code_card(m, p, cx))
-                            .child(self.topup_card(p, cx)),
+                            .child(self.topup_card(p)),
                     ),
             )
     }

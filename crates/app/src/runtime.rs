@@ -772,6 +772,15 @@ impl Runtime {
 }
 
 impl Model {
+    pub fn show_kk_site(&self) -> bool {
+        let (Some((uid, _)), Some(profile)) = (self.account.key(), &self.profile) else {
+            return false;
+        };
+        !self.profile_needs_binding
+            && profile.role_id.as_deref() == Some(uid)
+            && profile.guild.as_deref().map(str::trim) == Some("可不可熟成紅茶")
+    }
+
     pub fn effective_accent(&self) -> Accent {
         if self.settings.follow_school
             && let Some(school) = self.profile.as_ref().and_then(|p| p.school.as_deref())
@@ -1031,6 +1040,30 @@ mod tests {
         );
         assert_eq!((saved.theme, saved.accent), (ThemeMode::Dark, xuehe));
         assert_eq!(runtime.model().settings.tasks[0].time.hour(), 23);
+    }
+    #[test]
+    fn guild_links_follow_the_bound_role() {
+        let dir = tempfile::tempdir().expect("測試目錄");
+        let runtime = isolated(dir.path());
+        let mut m = runtime.model();
+        assert!(!m.show_kk_site());
+        m.account.uid = Some("123".into());
+        m.account.server_id = Some("1".into());
+        let mut profile = MemberProfile {
+            role_id: Some("123".into()),
+            guild: Some("可不可熟成紅茶二館".into()),
+            ..Default::default()
+        };
+        m.profile = Some(profile.clone());
+        assert!(!m.show_kk_site());
+        profile.guild = Some(" 可不可熟成紅茶 ".into());
+        m.profile = Some(profile);
+        assert!(m.show_kk_site());
+        m.profile_needs_binding = true;
+        assert!(!m.show_kk_site());
+        m.profile_needs_binding = false;
+        m.account.uid = Some("456".into());
+        assert!(!m.show_kk_site());
     }
     #[test]
     fn following_the_role_school_preserves_a_manual_choice() {
